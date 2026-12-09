@@ -50,7 +50,7 @@ try {
 
     Write-Host "[3/4] Copying docs, license, and MIT/CC0 showcase sample..." -ForegroundColor Cyan
     $DistDir = Join-Path $RepoRoot "dist\cs2port"
-    foreach ($doc in @("README.md", "LICENSE", "CONTRIBUTING.md")) {
+    foreach ($doc in @("README.md", "README.zh-CN.md", "LICENSE", "CONTRIBUTING.md")) {
         $src = Join-Path $RepoRoot $doc
         if (Test-Path $src) {
             Copy-Item -Force $src $DistDir
