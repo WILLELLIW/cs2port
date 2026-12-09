@@ -1,0 +1,214 @@
+# Declarative CS:GO / HL2 -> CS2 native model mapping rules.
+# Every target path is verified against the local CS2 VPK index at runtime.
+version: "0.3"
+
+exact:
+  models/props_vehicles/flatnose_truck.mdl: models/props_vehicles/flatnose_truck_wrecked.vmdl
+  models/props_vehicles/police_car_city.mdl: models/vehicles/swat_van/swat_van_generic_1.vmdl
+  models/props/cs_assault/forklift.mdl: models/vehicles/forklift_01/forklift_01.vmdl
+  models/props/cs_assault/handtruck.mdl: models/props/de_nuke/hr_nuke/nuke_hand_truck/nuke_hand_truck.vmdl
+  models/props/cs_assault/rustyrailing02.mdl: models/props/de_vertigo/railingstraight_128.vmdl
+  models/props/gg_vietnam/sandbags_line2.mdl: models/de_overpass/construction/cement_bags/cement_bag_stack_32.vmdl
+  models/props/gg_vietnam/sandbags_line3.mdl: models/de_overpass/construction/cement_bags/cement_bag_stack_32.vmdl
+  models/props/de_venice/venice_police_barrier/venice_police_barrier_taped_02.mdl: models/props/de_nuke/hr_nuke/nuke_concrete_barrier/nuke_concrete_barrier.vmdl
+  models/props_interiors/desk_metal.mdl: models/de_overpass/furniture/interior_industrial/interior_industrial_table_004.vmdl
+  models/props_interiors/desk_executive.mdl: models/de_overpass/furniture/interior_industrial/interior_industrial_table_004.vmdl
+
+prefix_rewrites:
+  - from_prefix: "models/props/de_prodigy/"
+    to_prefix: "models/props/de_vertigo/"
+  - from_prefix: "models/props/de_cbble/"
+    to_prefix: "models/props/de_inferno/"
+
+# Semantic fallback buckets used when a legacy CS:GO / HL2 model is absent from CS2 VPK.
+# First candidate verified present in the local CS2 VPK index wins.
+semantic_fallbacks:
+  - id: forklift
+    keywords: ["forklift"]
+    candidates:
+      - models/vehicles/forklift_01/forklift_01.vmdl
+      - models/props/de_nuke/hr_nuke/nuke_forklift/nuke_forklift_base.vmdl
+      - models/props/de_dust/hr_dust/dust_cart/dust_cart.vmdl
+  - id: cart_handtruck
+    keywords: ["handtruck", "pushcart", "cart"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/nuke_hand_truck/nuke_hand_truck.vmdl
+      - models/props/de_dust/hr_dust/dust_cart/dust_cart.vmdl
+      - models/props/de_dust/hr_dust/dust_cart/dust_cart_02.vmdl
+  - id: truck_trailer
+    keywords: ["trailer", "tanker"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/nuke_cars/nuke_truck_01_trailer.vmdl
+      - models/vehicles/truck_large_01/truck_large_01.vmdl
+  - id: truck
+    keywords: ["truck"]
+    candidates:
+      - models/props_vehicles/flatnose_truck_wrecked.vmdl
+      - models/vehicles/truck_large_01/truck_large_01.vmdl
+      - models/de_overpass/vehicles/flatnose_truck/flatnose_truck_generic_1.vmdl
+  - id: vehicle_car
+    keywords: ["car00", "cara_", "police_car", "hatchback", "sedan", "props_vehicles/"]
+    candidates:
+      - models/vehicles/compactcar_01/compactcar_exterior_01.vmdl
+      - models/props/de_inferno/hr_i/car_a/car_a.vmdl
+      - models/props_vehicles/van001a.vmdl
+  - id: bed
+    keywords: ["/bed.", "bed_"]
+    candidates:
+      - models/props/de_house/bed_rustic.vmdl
+  - id: desk
+    keywords: ["desk_executive", "desk_metal", "desk_console", "/desk"]
+    candidates:
+      - models/de_overpass/furniture/interior_industrial/interior_industrial_table_004.vmdl
+      - models/de_inferno/generic/reception_table_01.vmdl
+      - models/props/cs_office/security_desk.vmdl
+  - id: console_panel
+    keywords: ["console", "keycard", "speaker"]
+    candidates:
+      - models/props/de_train/hr_train_s2/train_electronics/train_electronics_equipment_enclosure_small_console_01.vmdl
+      - models/props/cs_office/computer.vmdl
+  - id: chair
+    keywords: ["chair"]
+    candidates:
+      - models/props/cs_office/chair_office.vmdl
+      - models/props/de_inferno/hr_i/inferno_chair/inferno_chair.vmdl
+  - id: refrigerator
+    keywords: ["refrigerator", "fridge"]
+    candidates:
+      - models/props_interiors/refrigerator01a.vmdl
+  - id: stove
+    keywords: ["stove"]
+    candidates:
+      - models/props_c17/furniturestove001a.vmdl
+  - id: sink_toilet
+    keywords: ["sink", "toilet"]
+    candidates:
+      - models/props/cs_office/cabinet_sink01.vmdl
+      - models/props/de_nuke/hr_nuke/nuke_sink/nuke_sink.vmdl
+  - id: water_heater
+    keywords: ["waterheater", "heater", "gas_pump"]
+    candidates:
+      - models/props/de_inferno/hr_i/inferno_water_heater/inferno_water_heater.vmdl
+      - models/props/de_nuke/hr_nuke/gas_meter/gas_meter_01.vmdl
+  - id: phone_booth
+    keywords: ["phone_booth", "booth"]
+    candidates:
+      - models/props/hr_massive/survival_phone_booth/survival_phone_booth.vmdl
+      - models/props/de_train/hr_train_s2/train_station_01/train_station_booth_01.vmdl
+  - id: locker_closet
+    keywords: ["locker", "closet", "washer", "dryer"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/nuke_locker/nuke_lockers_row.vmdl
+      - models/props/coop_cementplant/coop_foot_locker/coop_foot_locker_closed.vmdl
+  - id: cabinet
+    keywords: ["cabinet"]
+    candidates:
+      - models/props/cs_office/cabinet_kitchen01.vmdl
+      - models/props/cs_office/file_cabinet1.vmdl
+  - id: shelf
+    keywords: ["shelf", "shelves"]
+    candidates:
+      - models/props/cs_office/bookshelf1.vmdl
+      - models/props/cs_italy/it_mkt_shelf1.vmdl
+  - id: fence
+    keywords: ["fence"]
+    candidates:
+      - models/props/de_dust/hr_dust/dust_fences/dust_chainlink_fence_001_128.vmdl
+      - models/props/de_aztec/hr_aztec/aztec_archaeology/aztec_archaeology_rebar_fence_128_01.vmdl
+  - id: sandbag
+    keywords: ["sandbag"]
+    candidates:
+      - models/de_overpass/construction/cement_bags/cement_bag_stack_32.vmdl
+      - models/de_overpass/construction/cement_bags/cement_bag_stack_24.vmdl
+      - models/props/de_nuke/hr_nuke/nuke_concrete_barrier/nuke_concrete_barrier.vmdl
+  - id: barrier
+    keywords: ["barrier", "barricade"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/nuke_concrete_barrier/nuke_concrete_barrier.vmdl
+      - models/cs_italy/italy_barricade/italy_barricade.vmdl
+  - id: railing
+    keywords: ["railing", "guardrail", "handrail"]
+    candidates:
+      - models/props/de_vertigo/railingstraight_128.vmdl
+      - models/de_overpass/simple_railing/simple_railing_1_128.vmdl
+      - models/props/de_dust/hr_dust/dust_railings/dust_railing_a_128.vmdl
+  - id: door
+    keywords: ["door"]
+    candidates:
+      - models/props/cs_italy/it_doora.vmdl
+      - models/props/cs_italy/it_doorb.vmdl
+  - id: ladder
+    keywords: ["ladder"]
+    candidates:
+      - models/props/cs_assault/ladderaluminium128.vmdl
+      - models/props/cs_office/ladder01.vmdl
+  - id: light_fixture
+    keywords: ["light", "florescent", "fluorescent"]
+    candidates:
+      - models/props/cs_office/light_shop.vmdl
+      - models/props/cs_office/light_security.vmdl
+      - models/props/cs_office/light_ceiling.vmdl
+  - id: pipe
+    keywords: ["pipe", "gutter"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/gas_meter/gas_meter_pipe_64.vmdl
+      - models/props/de_dust/hr_dust/dust_wires/dust_wires_01_attachment_curvedpipe.vmdl
+  - id: wire
+    keywords: ["wire"]
+    candidates:
+      - models/props/cs_assault/wall_wires2.vmdl
+      - models/props/cs_assault/wirespout.vmdl
+  - id: vent_fan
+    keywords: ["vent", "fan"]
+    candidates:
+      - models/props/cs_assault/wall_vent.vmdl
+      - models/props/de_inferno/hr_i/inferno_ceiling_fan/inferno_ceiling_fan.vmdl
+  - id: meter
+    keywords: ["meter"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/gas_meter/gas_meter_01.vmdl
+  - id: tire
+    keywords: ["tire"]
+    candidates:
+      - models/props/de_nuke/hr_nuke/nuke_forklift/nuke_tire_stack.vmdl
+      - models/props/de_dust/hr_dust/dust_tire/tire001.vmdl
+  - id: pallet
+    keywords: ["pallet"]
+    candidates:
+      - models/props/de_dust/hr_dust/dust_wood_pallet/dust_wood_pallet_01.vmdl
+      - models/props/de_dust/pallet01.vmdl
+  - id: plywood
+    keywords: ["plywood"]
+    candidates:
+      - models/props/de_vertigo/construction_stack_plywood_01.vmdl
+      - models/props/hr_massive/survival_plywood/survival_plywood_01.vmdl
+  - id: paper_news
+    keywords: ["newspaper", "paper", "food_stack"]
+    candidates:
+      - models/props/cs_office/paperbox_pile_01.vmdl
+      - models/cs_italy/props/box/boxes_stack_1.vmdl
+  - id: barrel_drum
+    keywords: ["barrel", "drum"]
+    candidates:
+      - models/props/containers/barrels/steel_drum_barrel_01a.vmdl
+      - models/props/de_dust/dust_rusty_barrel.vmdl
+  - id: skybox_building
+    keywords: ["skybox", "palace", "building"]
+    candidates:
+      - models/props/de_dust/hr_dust/dust_skybox/dust_skybox_buildings_combined_01.vmdl
+      - models/props/cs_italy/italy_skybox_tower.vmdl
+  - id: tower_pole
+    keywords: ["tower", "pole"]
+    candidates:
+      - models/props/de_dust/hr_dust/dust_cell_tower/dust_cell_tower.vmdl
+      - models/props/de_aztec/hr_aztec/aztec_lighting/aztec_lighting_jobsite_polelight_01.vmdl
+  - id: crate_container
+    keywords: ["crate", "container", "box"]
+    candidates:
+      - models/props/coop_cementplant/coop_military_crate/coop_military_crate.vmdl
+      - models/cs_italy/props/box/boxes_stack_1.vmdl
+  - id: generic_fallback
+    keywords: []
+    candidates:
+      - models/props/coop_cementplant/coop_military_crate/coop_military_crate.vmdl
+      - models/cs_italy/props/box/cardboard_box_1.vmdl

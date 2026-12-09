@@ -1,0 +1,2349 @@
+"""Post-import CS2 .vmap patcher via Valve's dmxconvert.exe.
+
+Fixes three chronic Source 1 -> Source 2 visual failures automatically:
+1. Empty/broken `env_sky` skyname (causes pitch-black skybox and zero outdoor IBL).
+2. Under-scaled `light_environment` missing `skytexture` & baked flags.
+3. Sparse local light probe volumes leaving player viewmodels (hands/knife) pitch black.
+"""
+
+from __future__ import annotations
+
+import fnmatch
+import math
+import re
+import subprocess
+import sys
+import uuid
+from pathlib import Path
+from typing import Any
+
+import yaml
+from pydantic import BaseModel
+from srctools import Keyvalues
+from srctools.vmf import VMF
+
+from cs2port.emitters.models import discover_vmdl_default_idle_anims
+from cs2port.emitters.sounds import strip_soundchars
+from cs2port.emitters.ze_bridge import ZeBridgeSummary
+from cs2port.env.vpk_index import Cs2AssetIndex
+from cs2port.ir.models import MapProjectIR
+
+_SKY_SEMANTIC_RULES: list[tuple[tuple[str, ...], list[str]]] = [
+    (
+        ("blackout", "overcast", "cloudy", "rain", "storm", "fog"),
+        [
+            "materials/skybox/sky_overcast_01.vmat",
+            "materials/skybox/sky_csgo_cloudy01.vmat",
+            "materials/skybox/sky_rain_night_01.vmat",
+        ],
+    ),
+    (
+        ("night", "dark", "moon", "midnight"),
+        [
+            "materials/skybox/sky_rain_night_01.vmat",
+            "materials/skybox/light_test_sky_night_basic.vmat",
+            "materials/skybox/sky_overcast_01.vmat",
+        ],
+    ),
+    (
+        ("italy",),
+        [
+            "materials/skybox/cs_italy_s2_skybox_2.vmat",
+            "materials/skybox/sky_overcast_01.vmat",
+        ],
+    ),
+    (
+        ("dust", "desert", "mirage"),
+        [
+            "materials/skybox/sky_de_dust2.vmat",
+            "materials/skybox/sky_de_mirage.vmat",
+        ],
+    ),
+    (
+        ("nuke", "train", "industrial"),
+        [
+            "materials/skybox/sky_de_nuke.vmat",
+            "materials/skybox/sky_de_train03.vmat",
+        ],
+    ),
+    (
+        ("sunset", "dusk", "cbble"),
+        [
+            "materials/skybox/sky_cbble_sunset.vmat",
+            "materials/skybox/light_test_sky_sunset.vmat",
+        ],
+    ),
+    (
+        ("day", "sun", "office", "vertigo"),
+        [
+            "materials/skybox/sky_cs15_daylight01_hdr.vmat",
+            "materials/skybox/sky_de_vertigo.vmat",
+            "materials/skybox/sky_ar_baggage_01.vmat",
+        ],
+    ),
+]
+_DEFAULT_SKIES = [
+    "materials/skybox/sky_overcast_01.vmat",
+    "materials/skybox/sky_csgo_cloudy01.vmat",
+    "materials/skybox/sky_ar_baggage_01.vmat",
+]
+
+
+class VmapPatchSummary(BaseModel):
+    """Summary of automated post-import .vmap sky, lighting, and probe fixes."""
+
+    selected_sky_vmat: str
+    patched_lighting_prefab: bool = False
+    patched_environment_lights: bool = False
+    fixed_env_lights: int = 0
+    fixed_prop_dynamic_anims: int = 0
+    fixed_beam_entities: int = 0
+    remapped_particles: int = 0
+    fixed_surf_entities: int = 0
+    converted_soundevents: int = 0
+    rewritten_sound_io: int = 0
+    injected_ze_bridge_entities: int = 0
+    rewritten_ze_hud_io: int = 0
+    injected_global_probe: bool = False
+    injected_probe_count: int = 0
+    injected_lightmap_res_volumes: int = 0
+    skybox_3d_injected: bool = False
+
+
+def select_cs2_sky_material(
+    ir: MapProjectIR,
+    cs2_index: Cs2AssetIndex | None = None,
+    *,
+    sky_override: str | None = None,
+) -> str:
+    """Pick a verified CS2 native skybox .vmat matching the map's mood & legacy skyname."""
+    if sky_override:
+        cand = sky_override.replace("\\", "/").lower()
+        if not cand.startswith("materials/"):
+            cand = f"materials/skybox/{cand}"
+        if not cand.endswith(".vmat"):
+            cand = f"{cand}.vmat"
+        return cand
+
+    probe_text = f"{ir.meta.map_name} {ir.lighting.skybox_name or ''}".lower()
+    candidates: list[str] = []
+    for keywords, skies in _SKY_SEMANTIC_RULES:
+        if any(kw in probe_text for kw in keywords):
+            candidates.extend(skies)
+            break
+    candidates.extend(_DEFAULT_SKIES)
+
+    if cs2_index is not None:
+        for cand in candidates:
+            if cs2_index.has_material(cand):
+                return cand
+    return candidates[0]
+
+
+def _convert_vmap_to_kv2(dmxconvert_exe: Path, src_vmap: Path, dst_kv2: Path) -> None:
+    proc = subprocess.run(
+        [
+            str(dmxconvert_exe),
+            "-i",
+            str(src_vmap.resolve()),
+            "-o",
+            str(dst_kv2.resolve()),
+            "-oe",
+            "keyvalues2",
+        ],
+        cwd=str(dmxconvert_exe.parent),
+        stdin=subprocess.DEVNULL,
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        errors="ignore",
+        timeout=60,
+        check=False,
+    )
+    if proc.returncode != 0 or not dst_kv2.exists():
+        msg = (proc.stderr or proc.stdout or "").strip()[-400:]
+        raise RuntimeError(f"dmxconvert failed on {src_vmap.name}: {msg}")
+
+
+def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
+    """Patch env_sky and light_environment inside a KV2 lighting_prefab.vmap."""
+    out = kv2_text
+
+    # 1. Ensure sky_vmat is registered in $prefix_element$ map_asset_references
+    if sky_vmat not in out:
+        out = re.sub(
+            r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+            rf'\1\t\t"{sky_vmat}",\n',
+            out,
+            count=1,
+        )
+
+    # 2. Patch env_sky block: fill empty skyname with verified CS2 skybox .vmat
+    sky_targetname = "default_sky"
+
+    def _fix_env_sky(match: re.Match[str]) -> str:
+        nonlocal sky_targetname
+        block = match.group(0)
+        m_tn = re.search(r'"targetname"\s+"string"\s+"([^"]*)"', block)
+        if m_tn and m_tn.group(1).strip():
+            sky_targetname = m_tn.group(1).strip()
+        elif m_tn:
+            block = re.sub(
+                r'"targetname"\s+"string"\s+"[^"]*"',
+                f'"targetname" "string" "{sky_targetname}"',
+                block,
+            )
+        else:
+            block = block.replace(
+                '"classname" "string" "env_sky"',
+                f'"classname" "string" "env_sky"\n\t\t\t\t\t"targetname" "string" "{sky_targetname}"',
+            )
+        block = re.sub(
+            r'"skyname"\s+"string"\s+"[^"]*"',
+            f'"skyname" "string" "{sky_vmat}"',
+            block,
+        )
+        block = re.sub(
+            r'"brightnessscale"\s+"string"\s+"[^"]*"',
+            '"brightnessscale" "string" "1.0"',
+            block,
+        )
+        block = re.sub(
+            r'"StartDisabled"\s+"string"\s+"[^"]*"',
+            '"StartDisabled" "string" "0"',
+            block,
+        )
+        return block
+
+    out = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"env_sky"[^}]*\}',
+        _fix_env_sky,
+        out,
+        flags=re.DOTALL,
+    )
+
+    # 3. Patch light_environment block:
+    #    - In Source 2 (verified in lights_base.fgd), skytexture references env_sky's targetname
+    #    - directlight = "3" (Stationary) lights dynamic viewmodels/players + bakes GI + cubemaps
+    #    - indirectlight = "1" (Baked) matches Valve's official CS2 template
+    def _fix_light_env(match: re.Match[str]) -> str:
+        block = match.group(0)
+        if '"skytexture"' in block:
+            block = re.sub(
+                r'"skytexture"\s+"string"\s+"[^"]*"',
+                f'"skytexture" "string" "{sky_targetname}"',
+                block,
+            )
+        else:
+            block = block.replace(
+                '"classname" "string" "light_environment"',
+                '"classname" "string" "light_environment"\n'
+                f'\t\t\t\t\t"skytexture" "string" "{sky_targetname}"',
+            )
+        if '"skydirectlight"' not in block:
+            block = block.replace(
+                f'"skytexture" "string" "{sky_targetname}"',
+                f'"skytexture" "string" "{sky_targetname}"\n\t\t\t\t\t"skydirectlight" "string" "1"',
+            )
+        # Use Valve's official CS2 template settings: directlight="1" (Baked) + baked_light_indexing="1"
+        # so VRAD3 bakes direct sun occlusion into LPVs and sunlight never leaks onto indoor func_doors.
+        block = re.sub(r'"directlight"\s+"string"\s+"[^"]*"', '"directlight" "string" "1"', block)
+        block = re.sub(r'"indirectlight"\s+"string"\s+"[^"]*"', '"indirectlight" "string" "1"', block)
+        block = re.sub(r'"rendertocubemaps"\s+"string"\s+"[^"]*"', '"rendertocubemaps" "string" "1"', block)
+        if '"baked_light_indexing"' in block:
+            block = re.sub(
+                r'"baked_light_indexing"\s+"string"\s+"[^"]*"',
+                '"baked_light_indexing" "string" "1"',
+                block,
+            )
+        else:
+            block = block.replace(
+                '"directlight" "string" "1"',
+                '"directlight" "string" "1"\n\t\t\t\t\t"baked_light_indexing" "string" "1"',
+            )
+
+        m_br = re.search(r'"brightness"\s+"string"\s+"([^"]*)"', block)
+        try:
+            cur_br = float(m_br.group(1)) if m_br else 0.0
+        except ValueError:
+            cur_br = 0.0
+        if cur_br < 1.0:
+            block = re.sub(
+                r'"brightness"\s+"string"\s+"[^"]*"',
+                '"brightness" "string" "1.5"',
+                block,
+            )
+
+        m_si = re.search(r'"skyintensity"\s+"string"\s+"([^"]*)"', block)
+        try:
+            cur_si = float(m_si.group(1)) if m_si else 0.0
+        except ValueError:
+            cur_si = 0.0
+        if cur_si < 0.70:
+            block = re.sub(
+                r'"skyintensity"\s+"string"\s+"[^"]*"',
+                '"skyintensity" "string" "0.85"',
+                block,
+            )
+
+        # Lift near-black sun color (e.g. "33 33 32") so outdoor lighting stays legible
+        m_col = re.search(r'"color"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+        if m_col and max(int(m_col.group(1)), int(m_col.group(2)), int(m_col.group(3))) < 110:
+            block = re.sub(
+                r'"color"\s+"string"\s+"[^"]*"',
+                '"color" "string" "205 215 230"',
+                block,
+            )
+
+        m_scol = re.search(r'"skycolor"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+        if m_scol and max(int(m_scol.group(1)), int(m_scol.group(2)), int(m_scol.group(3))) < 130:
+            block = re.sub(
+                r'"skycolor"\s+"string"\s+"[^"]*"',
+                '"skycolor" "string" "165 185 210"',
+                block,
+            )
+
+        # Lift near-horizontal sun pitch (< 18 deg) so sunlight reaches streets over perimeter walls
+        def _lift_pitch(ang_match: re.Match[str]) -> str:
+            p, y, r = float(ang_match.group(1)), float(ang_match.group(2)), float(ang_match.group(3))
+            if abs(p) < 18.0:
+                return f'"angles" "qangle" "38 {y:g} {r:g}"'
+            return ang_match.group(0)
+
+        block = re.sub(
+            r'"angles"\s+"qangle"\s+"(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)\s+(-?\d+(?:\.\d+)?)"',
+            _lift_pitch,
+            block,
+        )
+        return block
+
+    out = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"light_environment"[^}]*\}\s*'
+        r'(?:"hitNormal"[^}]*?"angles"\s+"qangle"\s+"[^"]*")?',
+        _fix_light_env,
+        out,
+        flags=re.DOTALL,
+    )
+    return out
+
+
+def _build_toolslightmapres_mesh_kv2(
+    *,
+    node_id: int,
+    origin: tuple[float, float, float],
+    half_extents: tuple[float, float, float],
+) -> str:
+    """Build a Valve-verified 6-face axis-aligned CMapMesh textured with toolslightmapres.vmat."""
+    ox, oy, oz = origin
+    hx, hy, hz = half_extents
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    # Exact 8-vertex ordering matching Valve addon_template/maps/xxx_mapname_xxx.vmap
+    verts = [
+        f"{-hx:.1f} {-hy:.1f} {hz:.1f}",
+        f"{hx:.1f} {-hy:.1f} {hz:.1f}",
+        f"{-hx:.1f} {hy:.1f} {hz:.1f}",
+        f"{hx:.1f} {hy:.1f} {-hz:.1f}",
+        f"{-hx:.1f} {hy:.1f} {-hz:.1f}",
+        f"{hx:.1f} {hy:.1f} {hz:.1f}",
+        f"{hx:.1f} {-hy:.1f} {-hz:.1f}",
+        f"{-hx:.1f} {-hy:.1f} {-hz:.1f}",
+    ]
+
+    t5, t6, t7, t8, t9 = "\t" * 5, "\t" * 6, "\t" * 7, "\t" * 8, "\t" * 9
+
+    def _kv_arr(key: str, typ: str, vals: list[str], indent: str, item_indent: str) -> str:
+        body = ",\n".join(f'{item_indent}"{v}"' for v in vals)
+        return f'{indent}"{key}" "{typ}" \n{indent}[\n{body}\n{indent}]\n'
+
+    def _stream(name: str, sem: str, flags: int, arr_type: str, vals: list[str]) -> str:
+        data_blk = _kv_arr("data", arr_type, vals, t8, t9)
+        return (
+            f'{t7}"CDmePolygonMeshDataStream"\n'
+            f"{t7}{{\n"
+            f'{t8}"id" "elementid" "{uuid.uuid4()}"\n'
+            f'{t8}"name" "string" "{name}"\n'
+            f'{t8}"standardAttributeName" "string" "{sem}"\n'
+            f'{t8}"semanticName" "string" "{sem}"\n'
+            f'{t8}"semanticIndex" "int" "0"\n'
+            f'{t8}"vertexBufferLocation" "int" "0"\n'
+            f'{t8}"dataStateFlags" "int" "{flags}"\n'
+            f'{t8}"subdivisionBinding" "element" ""\n'
+            f"{data_blk}"
+            f"{t7}}}"
+        )
+
+    def _data_array(key: str, size: int, streams: list[str]) -> str:
+        joined = ",\n".join(streams)
+        return (
+            f'{t5}"{key}" "CDmePolygonMeshDataArray"\n'
+            f"{t5}{{\n"
+            f'{t6}"id" "elementid" "{uuid.uuid4()}"\n'
+            f'{t6}"size" "int" "{size}"\n'
+            f'{t6}"streams" "element_array" \n'
+            f"{t6}[\n{joined}\n{t6}]\n"
+            f"{t5}}}\n\n"
+        )
+
+    v_edge = ["0", "1", "22", "15", "8", "14", "6", "18"]
+    v_data = [str(i) for i in range(8)]
+    e_vert = [
+        "1", "0", "5", "1", "2", "5", "1", "6", "3", "4", "6", "3",
+        "7", "6", "3", "5", "7", "4", "0", "7", "2", "0", "4", "2",
+    ]
+    e_opp = [
+        "1", "0", "3", "2", "5", "4", "7", "6", "9", "8", "11", "10",
+        "13", "12", "15", "14", "17", "16", "19", "18", "21", "20", "23", "22",
+    ]
+    e_next = [
+        "2", "19", "4", "7", "21", "14", "1", "11", "10", "23", "12", "15",
+        "17", "6", "9", "3", "18", "8", "20", "13", "22", "0", "16", "5",
+    ]
+    e_face = [
+        "0", "5", "0", "3", "0", "4", "5", "3", "1", "4", "1", "3",
+        "1", "5", "4", "3", "2", "1", "2", "5", "2", "0", "2", "4",
+    ]
+    e_data = [str(i // 2) for i in range(24)]
+    e_vdata = [
+        "1", "0", "3", "2", "5", "4", "6", "7", "9", "8", "11", "10",
+        "13", "12", "14", "15", "17", "16", "19", "18", "21", "20", "23", "22",
+    ]
+    f_edge = ["21", "17", "22", "15", "14", "6"]
+    f_data = [str(i) for i in range(6)]
+    uvs = ["0 0"] * 24
+    norms = [
+        "0 -1 0", "0 0 1", "1 0 0", "0 0 1", "0 1 0", "0 0 1",
+        "0 -1 0", "1 0 0", "0 1 0", "0 0 -1", "1 0 0", "0 0 -1",
+        "0 -1 0", "0 0 -1", "0 1 0", "1 0 0", "0 0 -1", "-1 0 0",
+        "0 -1 0", "-1 0 0", "0 0 1", "-1 0 0", "0 1 0", "-1 0 0",
+    ]
+    tangs = [
+        "1 0 0 -1", "1 0 0 -1", "0 1 0 -1", "1 0 0 -1", "1 0 0 1", "1 0 0 -1",
+        "1 0 0 -1", "0 1 0 -1", "1 0 0 1", "1 0 0 1", "0 1 0 -1", "1 0 0 1",
+        "1 0 0 -1", "1 0 0 1", "1 0 0 1", "0 1 0 -1", "1 0 0 1", "0 1 0 1",
+        "1 0 0 -1", "0 1 0 1", "1 0 0 -1", "0 1 0 1", "1 0 0 1", "0 1 0 1",
+    ]
+    zeros6 = ["0"] * 6
+    zeros12 = ["0"] * 12
+    zeros24 = ["0"] * 24
+    scales6 = ["0.125 0.125"] * 6
+    axis_u = ["1 0 0 0", "1 0 0 0", "0 1 0 0", "0 1 0 0", "1 0 0 0", "1 0 0 0"]
+    axis_v = ["0 -1 0 0", "0 -1 0 0", "0 0 -1 0", "0 0 -1 0", "0 0 -1 0", "0 0 -1 0"]
+
+    topo_blocks = "".join(
+        [
+            _kv_arr("vertexEdgeIndices", "int_array", v_edge, t5, t6),
+            _kv_arr("vertexDataIndices", "int_array", v_data, t5, t6),
+            _kv_arr("edgeVertexIndices", "int_array", e_vert, t5, t6),
+            _kv_arr("edgeOppositeIndices", "int_array", e_opp, t5, t6),
+            _kv_arr("edgeNextIndices", "int_array", e_next, t5, t6),
+            _kv_arr("edgeFaceIndices", "int_array", e_face, t5, t6),
+            _kv_arr("edgeDataIndices", "int_array", e_data, t5, t6),
+            _kv_arr("edgeVertexDataIndices", "int_array", e_vdata, t5, t6),
+            _kv_arr("faceEdgeIndices", "int_array", f_edge, t5, t6),
+            _kv_arr("faceDataIndices", "int_array", f_data, t5, t6),
+            _kv_arr(
+                "materials",
+                "string_array",
+                ["materials/tools/toolslightmapres.vmat"],
+                t5,
+                t6,
+            ),
+        ]
+    )
+    vdata_blk = _data_array(
+        "vertexData", 8, [_stream("position:0", "position", 3, "vector3_array", verts)]
+    )
+    fvdata_blk = _data_array(
+        "faceVertexData",
+        24,
+        [
+            _stream("texcoord:0", "texcoord", 1, "vector2_array", uvs),
+            _stream("normal:0", "normal", 1, "vector3_array", norms),
+            _stream("tangent:0", "tangent", 1, "vector4_array", tangs),
+        ],
+    )
+    edata_blk = _data_array(
+        "edgeData", 12, [_stream("flags:0", "flags", 3, "int_array", zeros12)]
+    )
+    fdata_blk = _data_array(
+        "faceData",
+        6,
+        [
+            _stream("textureScale:0", "textureScale", 0, "vector2_array", scales6),
+            _stream("textureAxisU:0", "textureAxisU", 0, "vector4_array", axis_u),
+            _stream("textureAxisV:0", "textureAxisV", 0, "vector4_array", axis_v),
+            _stream("materialindex:0", "materialindex", 8, "int_array", zeros6),
+            _stream("flags:0", "flags", 3, "int_array", zeros6),
+            _stream("lightmapScaleBias:0", "lightmapScaleBias", 1, "int_array", zeros6),
+        ],
+    )
+    subdiv_blk = (
+        f'{t5}"subdivisionData" "CDmePolygonMeshSubdivisionData"\n'
+        f"{t5}{{\n"
+        f'{t6}"id" "elementid" "{uuid.uuid4()}"\n'
+        + _kv_arr("subdivisionLevels", "int_array", zeros24, t6, t7)
+        + f'{t6}"streams" "element_array" \n{t6}[\n{t6}]\n'
+        f"{t5}}}\n\n"
+    )
+
+    return (
+        '\t\t\t"CMapMesh"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"variableTargetKeys" "string_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"variableNames" "string_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"cubeMapName" "string" ""\n'
+        '\t\t\t\t"lightGroup" "string" ""\n'
+        '\t\t\t\t"visexclude" "bool" "0"\n'
+        '\t\t\t\t"disablemerging" "bool" "0"\n'
+        '\t\t\t\t"renderwithdynamic" "bool" "0"\n'
+        '\t\t\t\t"disableHeightDisplacement" "bool" "0"\n'
+        '\t\t\t\t"fademindist" "float" "-1"\n'
+        '\t\t\t\t"fademaxdist" "float" "0"\n'
+        '\t\t\t\t"bakelighting" "bool" "1"\n'
+        '\t\t\t\t"precomputelightprobes" "bool" "1"\n'
+        '\t\t\t\t"renderToCubemaps" "bool" "1"\n'
+        '\t\t\t\t"emissiveLightingEnabled" "bool" "1"\n'
+        '\t\t\t\t"emissiveLightingBoost" "float" "1"\n'
+        '\t\t\t\t"disableShadows" "int" "0"\n'
+        '\t\t\t\t"lightingDummy" "bool" "0"\n'
+        '\t\t\t\t"smoothingAngle" "float" "40"\n'
+        '\t\t\t\t"tintColor" "color" "255 255 255 255"\n'
+        '\t\t\t\t"renderAmt" "int" "255"\n'
+        '\t\t\t\t"physicsType" "string" "default"\n'
+        '\t\t\t\t"physicsGroup" "string" ""\n'
+        '\t\t\t\t"physicsInteractsAs" "string" ""\n'
+        '\t\t\t\t"physicsInteractsWith" "string" ""\n'
+        '\t\t\t\t"physicsInteractsExclude" "string" ""\n'
+        '\t\t\t\t"meshData" "CDmePolygonMesh"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"name" "string" "meshData"\n'
+        f"{topo_blocks}{vdata_blk}{fvdata_blk}{edata_blk}{fdata_blk}{subdiv_blk}"
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"physicsSimplificationOverride" "bool" "0"\n'
+        '\t\t\t\t"physicsSimplificationError" "float" "0"\n'
+        f'\t\t\t\t"origin" "vector3" "{ox:.1f} {oy:.1f} {oz:.1f}"\n'
+        '\t\t\t\t"angles" "qangle" "0 0 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        "\t\t\t}"
+    )
+
+
+def _point_in_exclude_bbox(
+    pt: tuple[float, float, float],
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None,
+    *,
+    pad: float = 32.0,
+) -> bool:
+    if exclude_bbox is None:
+        return False
+    bmin, bmax = exclude_bbox
+    return (
+        bmin[0] - pad <= pt[0] <= bmax[0] + pad
+        and bmin[1] - pad <= pt[1] <= bmax[1] + pad
+        and bmin[2] - pad <= pt[2] <= bmax[2] + pad
+    )
+
+
+def inject_lightmap_res_volumes_kv2(
+    kv2_text: str,
+    ir: MapProjectIR,
+    *,
+    max_volumes: int = 16,
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> tuple[str, int]:
+    """Inject toolslightmapres.vmat CMapMesh volumes around playable areas to boost VRAD3 density.
+
+    Without toolslightmapres volumes, VRAD3 allocates uniform texel density across distant
+    decorative oceans/skybox cliffs, starving playable indoor rooms of lightmap resolution.
+    """
+    lm_mat = "materials/tools/toolslightmapres.vmat"
+    if lm_mat in kv2_text:
+        return kv2_text, 0
+
+    # Gather playable entity coordinates (exclude 3D skybox camera / extracted skybox / distant logic)
+    pts: list[tuple[float, float, float]] = []
+    for n in ir.entities.nodes:
+        if n.origin is None:
+            continue
+        cls = n.classname.lower()
+        if cls in {"sky_camera", "env_sky", "light_environment", "shadow_control", "env_fog_controller"}:
+            continue
+        if _point_in_exclude_bbox(n.origin, exclude_bbox):
+            continue
+        pts.append(n.origin)
+
+    if not pts:
+        if ir.meta.world_bounds is None:
+            return kv2_text, 0
+        b = ir.meta.world_bounds
+        cx = 0.5 * (b.min_xyz[0] + b.max_xyz[0])
+        cy = 0.5 * (b.min_xyz[1] + b.max_xyz[1])
+        cz = 0.5 * (b.min_xyz[2] + b.max_xyz[2])
+        hx = max(256.0, 0.5 * (b.max_xyz[0] - b.min_xyz[0]) + 128.0)
+        hy = max(256.0, 0.5 * (b.max_xyz[1] - b.min_xyz[1]) + 128.0)
+        hz = max(192.0, 0.5 * (b.max_xyz[2] - b.min_xyz[2]) + 128.0)
+        vol_boxes = [((cx, cy, cz), (hx, hy, hz))]
+    else:
+        chosen: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+        for cell_xy, cell_z in ((2560.0, 1024.0), (3584.0, 1536.0), (5120.0, 2048.0)):
+            cells: dict[tuple[int, int, int], list[tuple[float, float, float]]] = {}
+            for x, y, z in pts:
+                key = (
+                    int(math.floor(x / cell_xy)),
+                    int(math.floor(y / cell_xy)),
+                    int(math.floor(z / cell_z)),
+                )
+                cells.setdefault(key, []).append((x, y, z))
+            chosen = cells
+            if len(cells) <= max_volumes:
+                break
+        ordered = sorted(chosen.values(), key=len, reverse=True)[:max_volumes]
+        vol_boxes = []
+        for grp in ordered:
+            xs = [p[0] for p in grp]
+            ys = [p[1] for p in grp]
+            zs = [p[2] for p in grp]
+            cx = 0.5 * (min(xs) + max(xs))
+            cy = 0.5 * (min(ys) + max(ys))
+            cz = 0.5 * (min(zs) + max(zs))
+            hx = max(320.0, 0.5 * (max(xs) - min(xs)) + 224.0)
+            hy = max(320.0, 0.5 * (max(ys) - min(ys)) + 224.0)
+            hz = max(224.0, 0.5 * (max(zs) - min(zs)) + 160.0)
+            vol_boxes.append(((cx, cy, cz), (hx, hy, hz)))
+
+    out = kv2_text
+    if lm_mat not in out:
+        out = re.sub(
+            r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+            rf'\1\t\t"{lm_mat}",\n',
+            out,
+            count=1,
+        )
+        # Clean dangling comma if map_asset_references was empty
+        out = re.sub(rf'("{re.escape(lm_mat)}"),(\s*\])', r"\1\2", out)
+
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+    next_node_id = (max(existing_ids) + 1) if existing_ids else 8000
+    meshes = [
+        _build_toolslightmapres_mesh_kv2(
+            node_id=next_node_id + idx,
+            origin=org,
+            half_extents=he,
+        )
+        for idx, (org, he) in enumerate(vol_boxes)
+    ]
+
+    anchor = '"world" "CMapWorld"'
+    world_pos = out.find(anchor)
+    if world_pos == -1:
+        return out, 0
+    children_match = re.search(
+        r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+        out[world_pos:],
+    )
+    if not children_match:
+        return out, 0
+    insert_at = world_pos + children_match.end()
+    rest = out[insert_at:].lstrip()
+    is_empty_arr = rest.startswith("]")
+    joined = ",\n".join(meshes) + ("\n" if is_empty_arr else ",\n")
+    return out[:insert_at] + joined + out[insert_at:], len(meshes)
+
+
+def _strip_giant_fallback_lpvs(kv2_text: str, *, max_extent: float = 3072.0) -> str:
+    """Remove source1import's giant unvoxelized outdoor fallback LPV (io=-2, flood=0).
+
+    source1import.exe appends a map-spanning env_combined_light_probe_volume (often >12,000u)
+    with flood_fill=0 and an outdoor cubemap origin. That monster eats half the VRAD3 LPV Atlas,
+    forces 500-700u voxels that bleed skybox sunlight through walls, and overrides indoor rooms.
+    Small hand-placed Source 1 cubemap volumes (<= 3072u) are preserved intact.
+    """
+    if '"env_combined_light_probe_volume"' not in kv2_text:
+        return kv2_text
+
+    out = kv2_text
+    # Locate each CMapEntity block by matching balanced braces
+    marker = '"CMapEntity"'
+    pos = 0
+    removals: list[tuple[int, int]] = []
+    while True:
+        idx = out.find(marker, pos)
+        if idx == -1:
+            break
+        brace_open = out.find("{", idx)
+        if brace_open == -1:
+            break
+        depth = 0
+        end = -1
+        for i in range(brace_open, len(out)):
+            ch = out[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end == -1:
+            break
+        blk = out[idx:end]
+        if '"env_combined_light_probe_volume"' in blk:
+            m_io = re.search(r'"indoor_outdoor_level"\s+"string"\s+"([^"]*)"', blk)
+            m_min = re.search(r'"box_mins"\s+"string"\s+"([^"]*)"', blk)
+            m_max = re.search(r'"box_maxs"\s+"string"\s+"([^"]*)"', blk)
+            is_giant = False
+            if m_io and m_io.group(1).strip() == "-2":
+                is_giant = True
+            elif m_min and m_max:
+                try:
+                    bmin = [float(v) for v in m_min.group(1).split()[:3]]
+                    bmax = [float(v) for v in m_max.group(1).split()[:3]]
+                    if len(bmin) == 3 and len(bmax) == 3:
+                        extents = [abs(bmax[k] - bmin[k]) for k in range(3)]
+                        if max(extents) > max_extent:
+                            is_giant = True
+                except ValueError:
+                    pass
+            if is_giant:
+                # Include leading indentation and trailing comma/newline cleanly
+                rm_start = idx
+                while rm_start > 0 and out[rm_start - 1] in " \t":
+                    rm_start -= 1
+                rm_end = end
+                while rm_end < len(out) and out[rm_end] in " \t":
+                    rm_end += 1
+                if rm_end < len(out) and out[rm_end] == ",":
+                    rm_end += 1
+                if rm_end < len(out) and out[rm_end] == "\r":
+                    rm_end += 1
+                if rm_end < len(out) and out[rm_end] == "\n":
+                    rm_end += 1
+                removals.append((rm_start, rm_end))
+        pos = end
+
+    for s, e in reversed(removals):
+        out = out[:s] + out[e:]
+    # Clean any dangling comma left right before a closing `]`
+    out = re.sub(r",(\s*\])", r"\1", out)
+    return out
+
+
+def _pick_cell_anchor_origin(
+    cell_items: list[tuple[int, tuple[float, float, float]]],
+    centroid: tuple[float, float, float],
+) -> tuple[float, float, float]:
+    """Select an authentic open-air entity coordinate inside the cell for cubemap capture."""
+    best_prio = min(prio for prio, _ in cell_items)
+    cands = [pt for prio, pt in cell_items if prio == best_prio]
+    cx, cy, cz = centroid
+    return min(
+        cands,
+        key=lambda p: (p[0] - cx) ** 2 + (p[1] - cy) ** 2 + (p[2] - cz) ** 2,
+    )
+
+
+def _compute_probe_clusters(
+    ir: MapProjectIR,
+    *,
+    max_clusters: int = 48,
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    include_outdoor_fallback: bool = True,
+) -> list[
+    tuple[
+        tuple[float, float, float],
+        tuple[float, float, float],
+        tuple[float, float, float],
+        float,
+        int,
+    ]
+]:
+    """Tile playable regions into compact, room-anchored 48u LPV + cubemap volumes.
+
+    Returns tuples of `(origin, box_mins, box_maxs, voxel_size, indoor_outdoor_level)` where
+    `box_mins` / `box_maxs` are relative to `origin`.
+
+    Why spatial tiling + 1 low-priority outdoor safety-net beats one giant map-spanning LPV:
+    1. VRAD3 caps single-volume grid resolution (~52 voxels/axis), crushing a 29,000u box down
+       to 500-700u voxels that bleed outdoor skybox sunlight straight through concrete walls.
+    2. Capturing each local `io=1` box's cubemap at an actual indoor light/cubemap/spawn coordinate
+       prevents indoor dynamic props & viewmodel arms from reflecting outdoor daylight skyboxes.
+    3. Appending 1 lowest-priority (`io=-2`, `voxelize=1`, `voxel_size=108.0`) playable-bounds
+       safety-net volume ensures sparse outdoor rooftops & perimeter ledges outside local room
+       cells never lose LPV coverage (preventing pitch-black weapons) while every `io=1` indoor
+       room strictly overrides it.
+    """
+    weighted_pts: list[tuple[int, tuple[float, float, float]]] = []
+    for n in ir.entities.nodes:
+        if n.origin is None:
+            continue
+        x, y, z = n.origin
+        cls = n.classname.lower()
+        if cls in {"sky_camera", "env_sky", "light_environment", "shadow_control", "env_fog_controller"}:
+            continue
+        if _point_in_exclude_bbox((x, y, z), exclude_bbox):
+            continue
+        if cls == "env_cubemap":
+            weighted_pts.append((0, (x, y, z)))
+        elif cls in {"light", "light_spot"}:
+            # Nudge 16u below ceiling brush so the cubemap camera stays in open room air
+            weighted_pts.append((1, (x, y, z - 16.0)))
+        elif cls in {
+            "info_player_counterterrorist",
+            "info_player_terrorist",
+            "info_player_start",
+            "info_teleport_destination",
+        }:
+            # Chest/eye height inside playable floor
+            weighted_pts.append((1, (x, y, z + 48.0)))
+        else:
+            weighted_pts.append((2, (x, y, z + 16.0)))
+
+    if not weighted_pts:
+        if ir.meta.world_bounds is not None:
+            b = ir.meta.world_bounds
+            pad = 256.0
+            cx = (b.min_xyz[0] + b.max_xyz[0]) * 0.5
+            cy = (b.min_xyz[1] + b.max_xyz[1]) * 0.5
+            cz = (b.min_xyz[2] + b.max_xyz[2]) * 0.5
+            hx = max(512.0, (b.max_xyz[0] - b.min_xyz[0]) * 0.5 + pad)
+            hy = max(512.0, (b.max_xyz[1] - b.min_xyz[1]) * 0.5 + pad)
+            hz = max(384.0, (b.max_xyz[2] - b.min_xyz[2]) * 0.5 + pad)
+            vox = 48.0 if max(2.0 * hx, 2.0 * hy) <= 2304.0 else 108.0
+            return [((cx, cy, cz), (-hx, -hy, -hz), (hx, hy, hz), vox, 1)]
+        return [((0.0, 0.0, 128.0), (-2048.0, -2048.0, -512.0), (2048.0, 2048.0, 512.0), 48.0, 1)]
+
+    local_cap = max(1, max_clusters - 1) if include_outdoor_fallback else max_clusters
+
+    # Pick the finest 3D cell grid that keeps total occupied zones <= local_cap
+    chosen_cells: dict[tuple[int, int, int], list[tuple[int, tuple[float, float, float]]]] = {}
+    grid_steps = (
+        (1536.0, 512.0),
+        (1920.0, 640.0),
+        (2304.0, 768.0),
+        (2880.0, 896.0),
+    )
+    for cell_xy, cell_z in grid_steps:
+        cells: dict[tuple[int, int, int], list[tuple[int, tuple[float, float, float]]]] = {}
+        for prio, pt in weighted_pts:
+            key = (
+                int(math.floor(pt[0] / cell_xy)),
+                int(math.floor(pt[1] / cell_xy)),
+                int(math.floor(pt[2] / cell_z)),
+            )
+            cells.setdefault(key, []).append((prio, pt))
+        chosen_cells = cells
+        if len(cells) <= local_cap:
+            break
+
+    # Sort densest / highest-priority cells first and cap at local_cap
+    ordered_cells = sorted(
+        chosen_cells.values(),
+        key=lambda items: (
+            sum(1 for prio, _ in items if prio <= 1),
+            len(items),
+        ),
+        reverse=True,
+    )[:local_cap]
+
+    boxes: list[
+        tuple[
+            tuple[float, float, float],
+            tuple[float, float, float],
+            tuple[float, float, float],
+            float,
+            int,
+        ]
+    ] = []
+    for items in ordered_cells:
+        xs = [p[0] for _, p in items]
+        ys = [p[1] for _, p in items]
+        zs = [p[2] for _, p in items]
+        pad_xy = 256.0
+        pad_z = 192.0
+        min_x, max_x = min(xs) - pad_xy, max(xs) + pad_xy
+        min_y, max_y = min(ys) - pad_xy, max(ys) + pad_xy
+        min_z, max_z = min(zs) - pad_z, max(zs) + pad_z
+
+        # Guarantee minimum room coverage around single-entity cells
+        if max_x - min_x < 640.0:
+            mid = 0.5 * (min_x + max_x)
+            min_x, max_x = mid - 320.0, mid + 320.0
+        if max_y - min_y < 640.0:
+            mid = 0.5 * (min_y + max_y)
+            min_y, max_y = mid - 320.0, mid + 320.0
+        if max_z - min_z < 384.0:
+            mid = 0.5 * (min_z + max_z)
+            min_z, max_z = mid - 192.0, mid + 192.0
+
+        centroid = (0.5 * (min_x + max_x), 0.5 * (min_y + max_y), 0.5 * (min_z + max_z))
+        ox, oy, oz = _pick_cell_anchor_origin(items, centroid)
+        bmins = (min_x - ox, min_y - oy, min_z - oz)
+        bmaxs = (max_x - ox, max_y - oy, max_z - oz)
+        max_axis = max(max_x - min_x, max_y - min_y, max_z - min_z)
+        # CS2 csgo.fgd valid voxel_size choices: 6.0 / 12.0 / 24.0 / 48.0 / 108.0
+        # Keep every volume <= 50 voxels per axis so VRAD3 never crushes resolution!
+        vox = 48.0 if max_axis <= 2400.0 else 108.0
+        boxes.append(((ox, oy, oz), bmins, bmaxs, vox, 1))
+
+    if include_outdoor_fallback:
+        all_xs = [p[0] for _, p in weighted_pts]
+        all_ys = [p[1] for _, p in weighted_pts]
+        all_zs = [p[2] for _, p in weighted_pts]
+        fb_min_x, fb_max_x = min(all_xs) - 512.0, max(all_xs) + 512.0
+        fb_min_y, fb_max_y = min(all_ys) - 512.0, max(all_ys) + 512.0
+        fb_min_z, fb_max_z = min(all_zs) - 384.0, max(all_zs) + 512.0
+        # Anchor the outdoor safety-net cubemap near the highest-Z playable point so it captures
+        # open rooftop/sky illumination instead of an underground corridor.
+        top_pt = max((p for _, p in weighted_pts), key=lambda p: p[2])
+        ox, oy, oz = top_pt[0], top_pt[1], min(fb_max_z - 64.0, top_pt[2] + 64.0)
+        boxes.append(
+            (
+                (ox, oy, oz),
+                (fb_min_x - ox, fb_min_y - oy, fb_min_z - oz),
+                (fb_max_x - ox, fb_max_y - oy, fb_max_z - oz),
+                108.0,
+                -2,
+            )
+        )
+
+    return boxes
+
+
+def _build_lpv_entity_kv2(
+    *,
+    node_id: int,
+    targetname: str,
+    origin: tuple[float, float, float],
+    box_mins: tuple[float, float, float],
+    box_maxs: tuple[float, float, float],
+    voxel_size: float,
+    io_level: int,
+    edge_fade: str,
+    bake_far_z: str = "4096.0",
+    seed: int = 123456789,
+) -> str:
+    ox, oy, oz = origin
+    mnx, mny, mnz = box_mins
+    mxx, mxy, mxz = box_maxs
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    return (
+        '\t\t\t"CMapEntity"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableTargetKeys" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableNames" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"relayPlugData" "DmePlugList"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"names" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"dataTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"plugTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"descriptions" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"connectionsData" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"entity_properties" "EditGameClassProps"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"classname" "string" "env_combined_light_probe_volume"\n'
+        f'\t\t\t\t\t"targetname" "string" "{targetname}"\n'
+        '\t\t\t\t\t"StartDisabled" "string" "0"\n'
+        '\t\t\t\t\t"cubemaptexture" "string" ""\n'
+        f'\t\t\t\t\t"bakefarz" "string" "{bake_far_z}"\n'
+        f'\t\t\t\t\t"box_mins" "string" "{mnx:.0f} {mny:.0f} {mnz:.0f}"\n'
+        f'\t\t\t\t\t"box_maxs" "string" "{mxx:.0f} {mxy:.0f} {mxz:.0f}"\n'
+        f'\t\t\t\t\t"voxel_size" "string" "{voxel_size:.1f}"\n'
+        '\t\t\t\t\t"flood_fill" "string" "0"\n'
+        '\t\t\t\t\t"voxelize" "string" "1"\n'
+        f'\t\t\t\t\t"indoor_outdoor_level" "string" "{io_level}"\n'
+        f'\t\t\t\t\t"edge_fade_dists" "string" "{edge_fade}"\n'
+        '\t\t\t\t\t"clientSideEntity" "string" "1"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"hitNormal" "vector3" "0 0 1"\n'
+        '\t\t\t\t"isProceduralEntity" "bool" "0"\n'
+        f'\t\t\t\t"origin" "vector3" "{ox:.1f} {oy:.1f} {oz:.1f}"\n'
+        '\t\t\t\t"angles" "qangle" "0 0 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"transformPin" "DmElement"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"name" "string" "transformPin"\n'
+        '\t\t\t\t\t"referenceName" "string" ""\n'
+        '\t\t\t\t\t"targetReferenceID" "uint64" "0x0"\n'
+        '\t\t\t\t\t"offsetOrigin" "vector3" "0 0 0"\n'
+        '\t\t\t\t\t"offsetAngles" "qangle" "0 0 0"\n'
+        '\t\t\t\t\t"pinAngles" "bool" "1"\n'
+        '\t\t\t\t\t"twoWay" "bool" "0"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        '\t\t\t\t"customVisGroup" "string" ""\n'
+        f'\t\t\t\t"randomSeed" "int" "{seed}"\n'
+        "\t\t\t}"
+    )
+
+
+def inject_global_light_probe_kv2(
+    kv2_text: str,
+    ir: MapProjectIR,
+    *,
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    include_outdoor_fallback: bool = True,
+) -> tuple[str, int]:
+    """Replace coarse fallback LPVs with crisp room-anchored 48u LPVs + 1 outdoor safety-net LPV."""
+    if "cs2port_global_light_probe" in kv2_text:
+        return kv2_text, 0
+
+    cleaned = _strip_giant_fallback_lpvs(kv2_text)
+    clusters = _compute_probe_clusters(
+        ir,
+        exclude_bbox=exclude_bbox,
+        include_outdoor_fallback=include_outdoor_fallback,
+    )
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', cleaned)]
+    next_node_id = (max(existing_ids) + 1) if existing_ids else 100
+
+    blocks: list[str] = []
+    for idx, (org, bmins, bmaxs, vox, io_level) in enumerate(clusters):
+        is_fallback = io_level == -2
+        blocks.append(
+            _build_lpv_entity_kv2(
+                node_id=next_node_id + idx,
+                targetname=(
+                    "cs2port_global_light_probe_fallback"
+                    if is_fallback
+                    else f"cs2port_global_light_probe_{idx}"
+                ),
+                origin=org,
+                box_mins=bmins,
+                box_maxs=bmaxs,
+                voxel_size=vox,
+                io_level=io_level,
+                edge_fade="64 64 64" if is_fallback else "48 48 32",
+                bake_far_z="8192.0" if is_fallback else "4096.0",
+                seed=123456789 + idx,
+            )
+        )
+
+    # Insert right at the start of world.children array
+    anchor = '"world" "CMapWorld"'
+    world_pos = cleaned.find(anchor)
+    if world_pos == -1:
+        return cleaned, 0
+    children_match = re.search(
+        r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+        cleaned[world_pos:],
+    )
+    if not children_match:
+        return cleaned, 0
+    insert_at = world_pos + children_match.end()
+    rest = cleaned[insert_at:].lstrip()
+    is_empty_arr = rest.startswith("]")
+    joined = ",\n".join(blocks) + ("\n" if is_empty_arr else ",\n")
+    patched = cleaned[:insert_at] + joined + cleaned[insert_at:]
+    return patched, len(blocks)
+
+
+def extract_vmf_s1_lights(
+    raw_vmf: Path,
+) -> list[tuple[tuple[float, float, float], str, float, float, int]]:
+    """Read Source 1 light / light_spot (origin, classname, raw_intensity, raw_distance, spawnflags)."""
+    if not raw_vmf.exists():
+        return []
+    try:
+        with raw_vmf.open("r", encoding="utf-8", errors="ignore") as f:
+            vmf = VMF.parse(Keyvalues.parse(f, filename=str(raw_vmf)))
+    except Exception:  # noqa: BLE001
+        return []
+
+    records: list[tuple[tuple[float, float, float], str, float, float, int]] = []
+    for ent in vmf.entities:
+        cls = str(ent.get("classname", "")).lower()
+        if cls not in {"light", "light_spot"}:
+            continue
+        org_parts = str(ent.get("origin", "")).split()
+        if len(org_parts) < 3:
+            continue
+        try:
+            origin = (float(org_parts[0]), float(org_parts[1]), float(org_parts[2]))
+        except ValueError:
+            continue
+        raw_light_parts = str(ent.get("_light", "")).split()
+        try:
+            intensity = float(raw_light_parts[3]) if len(raw_light_parts) >= 4 else 100.0
+        except ValueError:
+            intensity = 100.0
+        try:
+            dist = float(str(ent.get("_distance", "0")).strip() or "0")
+        except ValueError:
+            dist = 0.0
+        try:
+            sf = int(str(ent.get("spawnflags", "0")).strip() or "0")
+        except ValueError:
+            sf = 0
+        records.append((origin, cls, intensity, dist, sf))
+    return records
+
+
+def _match_s1_light(
+    origin: tuple[float, float, float] | None,
+    s2_cls: str,
+    s1_lights: list[tuple[tuple[float, float, float], str, float, float, int]] | None,
+) -> tuple[float, float, int] | None:
+    if origin is None or not s1_lights:
+        return None
+    want_cls = "light_spot" if s2_cls == "light_barn" else "light"
+    best: tuple[float, float, float, int] | None = None
+    ox, oy, oz = origin
+    for (sx, sy, sz), s_cls, inten, dist, sf in s1_lights:
+        if s_cls != want_cls:
+            continue
+        d2 = (ox - sx) ** 2 + (oy - sy) ** 2 + (oz - sz) ** 2
+        if d2 <= 25.0 and (best is None or d2 < best[0]):
+            best = (d2, inten, dist, sf)
+    if best is None:
+        return None
+    return best[1], best[2], best[3]
+
+
+def _set_kv2_string_prop(block: str, key: str, value: str) -> str:
+    pattern = rf'"{re.escape(key)}"\s+"string"\s+"[^"]*"'
+    if re.search(pattern, block):
+        return re.sub(pattern, lambda _: f'"{key}" "string" "{value}"', block, count=1)
+    return block
+
+
+def _upsert_kv2_string_prop(block: str, key: str, value: str) -> str:
+    pattern = rf'"{re.escape(key)}"\s+"string"\s+"[^"]*"'
+    if re.search(pattern, block):
+        return re.sub(pattern, lambda _: f'"{key}" "string" "{value}"', block, count=1)
+    idx = block.rfind("}")
+    if idx < 0:
+        return block
+    return block[:idx] + f'\t"{key}" "string" "{value}"\n' + block[idx:]
+
+
+def _remove_kv2_string_prop(block: str, key: str) -> str:
+    return re.sub(rf'^[ \t]*"{re.escape(key)}"\s+"string"\s+"[^"]*"\r?\n?', "", block, flags=re.MULTILINE)
+
+
+def _soften_s1_linear_color(r: int, g: int, b: int) -> tuple[int, int, int, float]:
+    """Compensate Source 1 gamma-space neon RGBs for Source 2's linear (c/255)^2.2 GI saturation."""
+    mx = max(r, g, b, 1)
+    mn = min(r, g, b)
+    sat = (mx - mn) / mx
+    if sat <= 0.55:
+        return r, g, b, sat
+    # Gently pull pure 0-channels upward toward luminance so red/green/cyan stay moody, not neon
+    blend = 0.32 * ((sat - 0.55) / 0.45)
+    nr = min(255, int(round(r + (mx - r) * blend)))
+    ng = min(255, int(round(g + (mx - g) * blend)))
+    nb = min(255, int(round(b + (mx - b) * blend)))
+    return nr, ng, nb, sat
+
+
+def patch_environment_lights_kv2(
+    kv2_text: str,
+    *,
+    s1_lights: list[tuple[tuple[float, float, float], str, float, float, int]] | None = None,
+) -> tuple[str, int]:
+    """Repair source1import.exe's broken indoor light_omni2 & light_barn entities.
+
+    Fixes four systematic Source 1 -> Source 2 lighting defects:
+    1. Respects Source 1 `spawnflags & 1` ("Initially Dark") so alarm/boss lights aren't baked ON.
+    2. Eliminates `"brightness" "nan"` and restores crushed light_omni2 / light_barn lumens & range.
+    3. Keeps tiny saturated indicator LEDs & short-`_distance` colored accents localized.
+    4. Gently desaturates extreme Source 1 neon RGBs for Source 2's linear PBR bounce space.
+    """
+    fixed_count = 0
+
+    def _fix_light_entity(match: re.Match[str]) -> str:
+        nonlocal fixed_count
+        full_block = match.group(0)
+        props_block = match.group(1)
+        tail = match.group(2)
+
+        m_cls = re.search(r'"classname"\s+"string"\s+"(light_omni2|light_barn)"', props_block)
+        if not m_cls:
+            return full_block
+        cls = m_cls.group(1)
+
+        m_br = re.search(r'"brightness"\s+"string"\s+"([^"]*)"', props_block)
+        m_lum = re.search(r'"brightness_lumens"\s+"string"\s+"([^"]*)"', props_block)
+        m_rng = re.search(r'"range"\s+"string"\s+"([^"]*)"', props_block)
+        m_col = re.search(r'"color"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', props_block)
+        m_org = re.search(r'"origin"\s+"vector3"\s+"([^"]+)"', tail)
+
+        br_raw = m_br.group(1).strip().lower() if m_br else ""
+        is_nan_br = br_raw in {"nan", "-nan", "inf", "-inf", "1.#qnan", "-1.#ind"}
+        try:
+            cur_lumens = float(m_lum.group(1)) if m_lum else 0.0
+        except ValueError:
+            cur_lumens = 0.0
+        try:
+            cur_range = float(m_rng.group(1)) if m_rng else 0.0
+        except ValueError:
+            cur_range = 0.0
+
+        origin: tuple[float, float, float] | None = None
+        if m_org:
+            op = m_org.group(1).split()
+            if len(op) >= 3:
+                try:
+                    origin = (float(op[0]), float(op[1]), float(op[2]))
+                except ValueError:
+                    origin = None
+
+        matched = _match_s1_light(origin, cls, s1_lights)
+        raw_intensity = matched[0] if matched is not None else None
+        raw_dist = matched[1] if matched is not None else 0.0
+        raw_sf = matched[2] if matched is not None else 0
+
+        new_props = props_block
+        changed = False
+
+        # 1. Disable lights marked "Initially Dark" (spawnflags & 1) in Source 1
+        if raw_sf & 1:
+            new_props = _set_kv2_string_prop(new_props, "enabled", "0")
+            changed = True
+
+        # 2. Gently soften extreme Source 1 neon RGB colors for VRAD3 linear-space GI
+        sat = 0.0
+        if m_col:
+            r0, g0, b0 = int(m_col.group(1)), int(m_col.group(2)), int(m_col.group(3))
+            nr, ng, nb, sat = _soften_s1_linear_color(r0, g0, b0)
+            if (nr, ng, nb) != (r0, g0, b0):
+                new_props = _set_kv2_string_prop(new_props, "color", f"{nr} {ng} {nb}")
+                changed = True
+
+        # 3. Repair NaN / crushed brightness & preserve localized saturated accents
+        if cls == "light_omni2":
+            is_tiny_colored_accent = (
+                sat > 0.70 and raw_intensity is not None and raw_intensity <= 15.0
+            )
+            is_short_colored_accent = sat > 0.70 and 0.0 < raw_dist <= 160.0
+            if is_tiny_colored_accent:
+                target_lumens = min(cur_lumens if cur_lumens > 0 else 600.0, 600.0)
+                target_range = min(cur_range if cur_range > 0 else 240.0, 240.0)
+                ev = math.log2(max(target_lumens, 1.0) / 1000.0)
+                legacy = target_lumens / 1000.0
+                new_props = _set_kv2_string_prop(
+                    new_props, "brightness_lumens", f"{int(round(target_lumens))}"
+                )
+                new_props = _set_kv2_string_prop(new_props, "brightness", f"{ev:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "brightness_legacy", f"{legacy:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "range", f"{target_range:.2f}")
+                changed = True
+            elif is_short_colored_accent:
+                base_i = raw_intensity if raw_intensity is not None else 30.0
+                target_lumens = min(1200.0, max(650.0, 450.0 + base_i * 12.0))
+                target_range = max(raw_dist, 180.0)
+                ev = math.log2(max(target_lumens, 1.0) / 1000.0)
+                legacy = target_lumens / 1000.0
+                new_props = _set_kv2_string_prop(
+                    new_props, "brightness_lumens", f"{int(round(target_lumens))}"
+                )
+                new_props = _set_kv2_string_prop(new_props, "brightness", f"{ev:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "brightness_legacy", f"{legacy:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "range", f"{target_range:.2f}")
+                changed = True
+            elif is_nan_br or (cur_range > 0.0 and cur_range <= 96.0):
+                if raw_intensity is not None and raw_intensity < 10.0 and 0.0 < raw_dist <= 96.0:
+                    target_lumens = max(cur_lumens, 1600.0)
+                    target_range = max(cur_range, 360.0)
+                else:
+                    base_i = raw_intensity if raw_intensity is not None else 50.0
+                    # Slightly cap saturated colored fills so they don't overpower neutral lighting
+                    cap = 2600.0 if sat > 0.70 else 4800.0
+                    target_lumens = max(cur_lumens, min(cap, max(2000.0, 1600.0 + base_i * 20.0)))
+                    target_range = max(cur_range, 512.0) if cur_range > 0.0 else cur_range
+                ev = math.log2(max(target_lumens, 1.0) / 1000.0)
+                legacy = target_lumens / 1000.0
+                new_props = _set_kv2_string_prop(
+                    new_props, "brightness_lumens", f"{int(round(target_lumens))}"
+                )
+                new_props = _set_kv2_string_prop(new_props, "brightness", f"{ev:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "brightness_legacy", f"{legacy:.4f}")
+                if target_range > cur_range:
+                    new_props = _set_kv2_string_prop(new_props, "range", f"{target_range:.2f}")
+                changed = True
+
+        elif cls == "light_barn":
+            if is_nan_br or cur_lumens < 450.0 or (0.0 < cur_range < 512.0):
+                base_i = raw_intensity if raw_intensity is not None else 200.0
+                target_lumens = max(cur_lumens, min(950.0, max(520.0, 350.0 + base_i * 1.1)))
+                target_range = max(cur_range, 640.0) if cur_range > 0.0 else 640.0
+                ev = math.log2(max(target_lumens, 1.0) / 250.0)
+                legacy = target_lumens / 250.0
+                new_props = _set_kv2_string_prop(
+                    new_props, "brightness_lumens", f"{int(round(target_lumens))}"
+                )
+                new_props = _set_kv2_string_prop(new_props, "brightness", f"{ev:.4f}")
+                new_props = _set_kv2_string_prop(new_props, "brightness_legacy", f"{legacy:.4f}")
+                if target_range > cur_range:
+                    new_props = _set_kv2_string_prop(new_props, "range", f"{int(round(target_range))}")
+                new_props = _set_kv2_string_prop(new_props, "bouncescale", "1.4")
+                changed = True
+
+        if changed:
+            fixed_count += 1
+            return new_props + tail
+        return full_block
+
+    patched = re.sub(
+        r'("entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"(?:light_omni2|light_barn)"[^}]*\})'
+        r'(\s*"hitNormal"[^}]*?"origin"\s+"vector3"\s+"[^"]*")',
+        _fix_light_entity,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+    return patched, fixed_count
+
+
+def patch_prop_dynamic_anims_kv2(
+    kv2_text: str,
+    vmdl_idle_anims: dict[str, tuple[str, bool]],
+) -> tuple[str, int]:
+    """Configure legacy Source 1 animated prop_dynamic entities to play their idle sequence in CS2.
+
+    `source1import.exe` leaves `use_animgraph = "1"` and `StartingAnim = ""` on imported
+    `prop_dynamic` entities. In CS2, `use_animgraph = "1"` ignores `StartingAnim` and can break
+    legacy `SetAnimation` I/O, while Maya Y-up models render sideways in bind pose unless their
+    initial sequence plays on spawn. Leave `IdleAnim` empty so scripted `SetAnimation(open)` holds.
+    """
+    if not vmdl_idle_anims or '"prop_dynamic"' not in kv2_text:
+        return kv2_text, 0
+
+    fixed = 0
+
+    def _fix_prop(match: re.Match[str]) -> str:
+        nonlocal fixed
+        props_block = match.group(0)
+        m_mdl = re.search(r'"model"\s+"string"\s+"([^"]+)"', props_block)
+        if not m_mdl:
+            return props_block
+        mdl_key = m_mdl.group(1).replace("\\", "/").strip().lower()
+        info = vmdl_idle_anims.get(mdl_key)
+        if info is None:
+            return props_block
+        idle_name, is_looping = info
+        new_block = _set_kv2_string_prop(props_block, "use_animgraph", "0")
+        m_start = re.search(r'"StartingAnim"\s+"string"\s+"([^"]*)"', new_block)
+        if m_start is None or m_start.group(1).strip() == "":
+            new_block = _set_kv2_string_prop(new_block, "StartingAnim", idle_name)
+            loop_mode = "ANIM_LOOP_MODE_LOOPING" if is_looping else "ANIM_LOOP_MODE_NOT_LOOPING"
+            new_block = _set_kv2_string_prop(new_block, "StartingAnimationLoopMode", loop_mode)
+        if new_block != props_block:
+            fixed += 1
+        return new_block
+
+    patched = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"prop_dynamic"[^}]*\}',
+        _fix_prop,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+    return patched, fixed
+
+
+def patch_audio_entities_kv2(
+    kv2_text: str,
+    message_to_event: dict[str, str],
+) -> tuple[str, int, set[str]]:
+    """Convert imported ambient_generic entities to CS2 point_soundevent bound to soundevents_addon."""
+    if not message_to_event or '"ambient_generic"' not in kv2_text:
+        return kv2_text, 0, set()
+
+    converted = 0
+    converted_targets: set[str] = set()
+
+    def _convert_ambient(match: re.Match[str]) -> str:
+        nonlocal converted
+        props = match.group(0)
+        m_msg = re.search(r'"message"\s+"string"\s+"([^"]*)"', props)
+        if not m_msg:
+            return props
+        clean_msg, _ = strip_soundchars(m_msg.group(1))
+        event_name = message_to_event.get(clean_msg.lower())
+        if not event_name:
+            return props
+
+        m_tn = re.search(r'"targetname"\s+"string"\s+"([^"]*)"', props)
+        if m_tn and m_tn.group(1).strip():
+            converted_targets.add(m_tn.group(1).strip().lower())
+
+        m_sf = re.search(r'"spawnflags"\s+"string"\s+"([^"]*)"', props)
+        try:
+            sf = int(float(m_sf.group(1).strip())) if m_sf and m_sf.group(1).strip() else 0
+        except ValueError:
+            sf = 0
+        start_on_spawn = "0" if (sf & 16) else "1"
+        entity_idx_sel = "0" if (sf & 1) else "1"
+
+        m_src = re.search(r'"SourceEntityName"\s+"string"\s+"([^"]*)"', props)
+        src_ent = m_src.group(1).strip() if m_src else ""
+
+        new_props = _set_kv2_string_prop(props, "classname", "point_soundevent")
+        new_props = _remove_kv2_string_prop(new_props, "message")
+        new_props = _upsert_kv2_string_prop(new_props, "soundName", event_name)
+        new_props = _upsert_kv2_string_prop(new_props, "startOnSpawn", start_on_spawn)
+        new_props = _upsert_kv2_string_prop(new_props, "stopOnNew", "1")
+        new_props = _upsert_kv2_string_prop(new_props, "toLocalPlayer", "0")
+        new_props = _upsert_kv2_string_prop(new_props, "entityIndexSelection", entity_idx_sel)
+        if src_ent:
+            new_props = _upsert_kv2_string_prop(new_props, "sourceEntityName", src_ent)
+        converted += 1
+        return new_props
+
+    patched = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"ambient_generic"[^}]*\}',
+        _convert_ambient,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+    return patched, converted, converted_targets
+
+
+def rewrite_soundevent_connections_kv2(
+    kv2_text: str,
+    converted_targets: set[str],
+) -> tuple[str, int]:
+    """Rewrite legacy ambient_generic I/O (PlaySound / Volume 0 / StopSound) to point_soundevent."""
+    if not converted_targets or '"DmeConnectionData"' not in kv2_text:
+        return kv2_text, 0
+
+    rewritten = 0
+
+    def _matches_target(tgt: str) -> bool:
+        low = tgt.strip().lower()
+        if not low:
+            return False
+        if low in converted_targets:
+            return True
+        if "*" in low:
+            return any(fnmatch.fnmatchcase(cand, low) for cand in converted_targets)
+        return False
+
+    def _fix_conn(match: re.Match[str]) -> str:
+        nonlocal rewritten
+        blk = match.group(0)
+        m_tgt = re.search(r'"targetName"\s+"string"\s+"([^"]*)"', blk)
+        m_inp = re.search(r'"inputName"\s+"string"\s+"([^"]*)"', blk)
+        if not (m_tgt and m_inp) or not _matches_target(m_tgt.group(1)):
+            return blk
+
+        inp_low = m_inp.group(1).strip().lower()
+        m_par = re.search(r'"overrideParam"\s+"string"\s+"([^"]*)"', blk)
+        param = m_par.group(1).strip() if m_par else ""
+
+        new_inp: str | None = None
+        if inp_low in {"playsound", "togglesound"}:
+            new_inp = "StartSound"
+        elif inp_low in {"stopsound", "fadeout"}:
+            new_inp = "StopSound"
+        elif inp_low == "volume":
+            try:
+                val = float(param) if param else 0.0
+            except ValueError:
+                val = 0.0
+            new_inp = "StopSound" if val <= 0.01 else "StartSound"
+
+        if new_inp is None:
+            return blk
+        new_blk = _set_kv2_string_prop(blk, "inputName", new_inp)
+        new_blk = _set_kv2_string_prop(new_blk, "overrideParam", "")
+        if new_blk != blk:
+            rewritten += 1
+        return new_blk
+
+    patched = re.sub(
+        r'"DmeConnectionData"\s*\{[^}]*\}',
+        _fix_conn,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+    return patched, rewritten
+
+
+def _build_kv2_point_entity(
+    *,
+    node_id: int,
+    classname: str,
+    targetname: str,
+    extra_props: dict[str, str],
+    origin: str = "0 0 64",
+    seed: int = 234567890,
+) -> str:
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    prop_lines = [
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"',
+        f'\t\t\t\t\t"classname" "string" "{classname}"',
+        f'\t\t\t\t\t"targetname" "string" "{targetname}"',
+    ]
+    for k, v in extra_props.items():
+        prop_lines.append(f'\t\t\t\t\t"{k}" "string" "{v}"')
+    props_joined = "\n".join(prop_lines)
+    return (
+        '\t\t\t"CMapEntity"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"variableTargetKeys" "string_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"variableNames" "string_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"relayPlugData" "DmePlugList"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"names" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"dataTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"plugTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"descriptions" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"connectionsData" "element_array" \n\t\t\t\t[\n\t\t\t\t]\n'
+        '\t\t\t\t"entity_properties" "EditGameClassProps"\n'
+        "\t\t\t\t{\n"
+        f"{props_joined}\n"
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"hitNormal" "vector3" "0 0 1"\n'
+        '\t\t\t\t"isProceduralEntity" "bool" "0"\n'
+        f'\t\t\t\t"origin" "vector3" "{origin}"\n'
+        '\t\t\t\t"angles" "qangle" "0 0 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"transformPin" "DmElement"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"name" "string" "transformPin"\n'
+        '\t\t\t\t\t"referenceName" "string" ""\n'
+        '\t\t\t\t\t"targetReferenceID" "uint64" "0x0"\n'
+        '\t\t\t\t\t"offsetOrigin" "vector3" "0 0 0"\n'
+        '\t\t\t\t\t"offsetAngles" "qangle" "0 0 0"\n'
+        '\t\t\t\t\t"pinAngles" "bool" "1"\n'
+        '\t\t\t\t\t"twoWay" "bool" "0"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        '\t\t\t\t"customVisGroup" "string" ""\n'
+        f'\t\t\t\t"randomSeed" "int" "{seed}"\n'
+        "\t\t\t}"
+    )
+
+
+def patch_ze_bridge_kv2(
+    kv2_text: str,
+    bridge: ZeBridgeSummary,
+    *,
+    inject_entities: bool = True,
+) -> tuple[str, int, int]:
+    """Inject point_script + custom_hud_layout into gameplay.vmap and rewire game_text/equip I/O."""
+    if not bridge.enabled:
+        return kv2_text, 0, 0
+
+    out = kv2_text
+    injected = 0
+
+    if inject_entities and '"cs2port_ze_script"' not in out:
+        existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+        next_node_id = (max(existing_ids) + 1) if existing_ids else 9000
+        ent_blocks: list[str] = []
+        if bridge.bridge_js_rel:
+            vjs_rel = bridge.bridge_js_rel[:-3] + ".vjs"
+            ent_blocks.append(
+                _build_kv2_point_entity(
+                    node_id=next_node_id,
+                    classname="point_script",
+                    targetname="cs2port_ze_script",
+                    extra_props={"cs_script": vjs_rel},
+                    seed=234567891,
+                )
+            )
+            next_node_id += 1
+        if bridge.hud_xml_rel:
+            vxml_rel = bridge.hud_xml_rel[:-4] + ".vxml"
+            ent_blocks.append(
+                _build_kv2_point_entity(
+                    node_id=next_node_id,
+                    classname="custom_hud_layout",
+                    targetname="cs2port_hud_layout",
+                    extra_props={"layout": vxml_rel, "observable": ""},
+                    seed=234567892,
+                )
+            )
+        if ent_blocks:
+            anchor = '"world" "CMapWorld"'
+            world_pos = out.find(anchor)
+            if world_pos != -1:
+                children_match = re.search(
+                    r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+                    out[world_pos:],
+                )
+                if children_match:
+                    insert_at = world_pos + children_match.end()
+                    rest = out[insert_at:].lstrip()
+                    is_empty_arr = rest.startswith("]")
+                    joined = ",\n".join(ent_blocks) + ("\n" if is_empty_arr else ",\n")
+                    out = out[:insert_at] + joined + out[insert_at:]
+                    injected = len(ent_blocks)
+
+    rewritten = 0
+
+    def _rewire_conn(match: re.Match[str]) -> str:
+        nonlocal rewritten
+        blk = match.group(0)
+        m_tgt = re.search(r'"targetName"\s+"string"\s+"([^"]*)"', blk)
+        m_inp = re.search(r'"inputName"\s+"string"\s+"([^"]*)"', blk)
+        if not (m_tgt and m_inp):
+            return blk
+        tgt_low = m_tgt.group(1).strip().lower()
+        inp_low = m_inp.group(1).strip().lower()
+        m_par = re.search(r'"overrideParam"\s+"string"\s+"([^"]*)"', blk)
+        param = m_par.group(1) if m_par else ""
+
+        script_input: str | None = None
+        if tgt_low in bridge.display_key_by_target:
+            if inp_low in {"display", "showhudhint"}:
+                script_input = bridge.display_key_by_target[tgt_low]
+            elif inp_low == "hidehudhint":
+                script_input = bridge.hide_key_by_target.get(tgt_low)
+            elif inp_low == "settext":
+                script_input = bridge.settext_key_by_pair.get(f"{tgt_low}::{param}")
+        elif tgt_low in bridge.equip_key_by_target:
+            if inp_low in {"use", "triggerforactivatedplayer", "triggerforallplayers"}:
+                script_input = bridge.equip_key_by_target[tgt_low]
+
+        if script_input is None:
+            return blk
+        new_blk = _set_kv2_string_prop(blk, "targetName", "cs2port_ze_script")
+        new_blk = _set_kv2_string_prop(new_blk, "inputName", "RunScriptInput")
+        new_blk = _set_kv2_string_prop(new_blk, "overrideParam", script_input)
+        if new_blk != blk:
+            rewritten += 1
+        return new_blk
+
+    if '"DmeConnectionData"' in out:
+        out = re.sub(r'"DmeConnectionData"\s*\{[^}]*\}', _rewire_conn, out, flags=re.DOTALL)
+    return out, injected, rewritten
+
+
+def patch_beam_entities_kv2(
+    kv2_text: str,
+    *,
+    prefab_prefix: str = "[PR#]",
+) -> tuple[str, int]:
+    """Guard env_beam/env_laser against CS2 server.dll CBeam::SetStartPos NULL-parent crash.
+
+    In CS2 Source 2 server.dll, CBeam::SetStartPos/SetEndPos infinitely recurse/loop when
+    GetMoveParent() == nullptr (0xC00000FD stack overflow on unparented env_beam/env_laser).
+    Also fixes missing prefab `[PR#]` prefixes that source1import omits on legacy beam target keys.
+    """
+    if '"env_beam"' not in kv2_text and '"env_laser"' not in kv2_text:
+        return kv2_text, 0
+
+    fixed = 0
+    need_anchor = False
+    anchor_name = "cs2port_beam_anchor"
+    prefixed_anchor = f"{prefab_prefix}{anchor_name}"
+
+    def _prefix_ref(val: str) -> str:
+        s = val.strip()
+        if not s or not prefab_prefix or s.startswith((prefab_prefix, "!")):
+            return s
+        return f"{prefab_prefix}{s}"
+
+    def _fix_beam(match: re.Match[str]) -> str:
+        nonlocal fixed, need_anchor
+        props = match.group(0)
+        new_props = props
+
+        m_parent = re.search(r'"parentname"\s+"string"\s+"([^"]*)"', new_props)
+        cur_parent = m_parent.group(1).strip() if m_parent else ""
+        if not cur_parent:
+            new_props = _upsert_kv2_string_prop(new_props, "parentname", prefixed_anchor)
+            need_anchor = True
+        else:
+            fixed_parent = _prefix_ref(cur_parent)
+            if fixed_parent != cur_parent:
+                new_props = _set_kv2_string_prop(new_props, "parentname", fixed_parent)
+
+        for ref_key in ("LightningStart", "LightningEnd", "LaserTarget"):
+            m_ref = re.search(rf'"{ref_key}"\s+"string"\s+"([^"]*)"', new_props)
+            if m_ref and m_ref.group(1).strip():
+                fixed_ref = _prefix_ref(m_ref.group(1))
+                if fixed_ref != m_ref.group(1):
+                    new_props = _set_kv2_string_prop(new_props, ref_key, fixed_ref)
+
+        m_tex = re.search(r'"texture"\s+"string"\s+"([^"]*)"', new_props)
+        if m_tex:
+            tex_low = m_tex.group(1).strip().lower()
+            if tex_low.endswith((".vmt", ".spr")):
+                new_props = _set_kv2_string_prop(new_props, "texture", "materials/cable/cable.vmat")
+
+        if new_props != props:
+            fixed += 1
+        return new_props
+
+    out = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+        r'"classname"\s+"string"\s+"(?:env_beam|env_laser)"[^}]*\}',
+        _fix_beam,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+
+    if need_anchor and f'"{anchor_name}"' not in out:
+        existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+        next_node_id = (max(existing_ids) + 1) if existing_ids else 9500
+        anchor_block = _build_kv2_point_entity(
+            node_id=next_node_id,
+            classname="info_target",
+            targetname=anchor_name,
+            extra_props={"spawnflags": "1"},
+            origin="0 0 0",
+            seed=234567899,
+        )
+        world_pos = out.find('"world" "CMapWorld"')
+        if world_pos != -1:
+            children_match = re.search(
+                r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+                out[world_pos:],
+            )
+            if children_match:
+                insert_at = world_pos + children_match.end()
+                rest = out[insert_at:].lstrip()
+                is_empty_arr = rest.startswith("]")
+                out = out[:insert_at] + anchor_block + ("\n" if is_empty_arr else ",\n") + out[insert_at:]
+
+    return out, fixed
+
+
+def _load_particle_rules() -> dict[str, Any]:
+    rel = Path("mappings") / "particles" / "csgo_to_cs2.yaml"
+    candidates: list[Path] = []
+    meipass = getattr(sys, "_MEIPASS", None)
+    if meipass:
+        candidates.append(Path(meipass) / rel)
+    candidates.append(Path(__file__).resolve().parents[3] / rel)
+    candidates.append(Path.cwd() / rel)
+    for path in candidates:
+        if path.exists():
+            return dict(yaml.safe_load(path.read_text(encoding="utf-8")) or {})
+    return {}
+
+
+def resolve_cs2_particle(
+    effect_name: str,
+    cs2_index: Cs2AssetIndex | None = None,
+    *,
+    rules: dict[str, Any] | None = None,
+) -> str:
+    """Resolve a Source 1 bare particle name or custom `.pcf` effect to a verified CS2 `.vpcf`."""
+    raw = effect_name.replace("\\", "/").strip()
+    if not raw:
+        return raw
+    norm = raw.lower()
+    if norm.endswith(".vpcf_c"):
+        norm = norm[:-2]
+    if norm.endswith(".pcf"):
+        norm = norm[:-4] + ".vpcf"
+
+    # 1. Already a verified CS2 native .vpcf
+    if cs2_index is not None and norm.endswith(".vpcf") and cs2_index.has_particle(norm):
+        return norm
+
+    rule_data = rules if rules is not None else _load_particle_rules()
+    exact_map: dict[str, str] = {
+        str(k).strip().lower(): str(v).strip().lower()
+        for k, v in (rule_data.get("exact_overrides") or {}).items()
+    }
+    stem = Path(norm).stem.lower()
+
+    def _valid(cand: str) -> bool:
+        if not cand:
+            return False
+        if cs2_index is None:
+            return True
+        return cs2_index.has_particle(cand)
+
+    # 2. Exact override table (full path or bare stem)
+    for key in (norm, stem):
+        if key in exact_map and _valid(exact_map[key]):
+            return exact_map[key]
+
+    # 3. Exact stem match against CS2 native VPK particle catalog
+    if cs2_index is not None:
+        stem_hits = cs2_index.find_particles_by_stem(stem)
+        if stem_hits:
+            return stem_hits[0]
+
+    # 4. Semantic keyword rules
+    for item in rule_data.get("keyword_rules") or []:
+        if not isinstance(item, dict):
+            continue
+        kws = [str(kw).lower() for kw in (item.get("keywords") or [])]
+        tgt = str(item.get("target") or "").strip().lower()
+        if tgt and any(kw in norm for kw in kws) and _valid(tgt):
+            return tgt
+
+    # 5. Safe verified CS2 placeholder particle
+    fallback = str(
+        rule_data.get("default_fallback") or "particles/ambient_fx/ambient_sparks_glow.vpcf"
+    ).strip().lower()
+    if _valid(fallback):
+        return fallback
+    if cs2_index is not None and cs2_index.particles:
+        return cs2_index.particles[0]
+    return fallback
+
+
+def patch_particle_entities_kv2(
+    kv2_text: str,
+    *,
+    cs2_index: Cs2AssetIndex | None = None,
+) -> tuple[str, int]:
+    """Remap missing Source 1 / custom `.pcf` info_particle_system effects to verified CS2 `.vpcf`."""
+    if '"info_particle_system"' not in kv2_text:
+        return kv2_text, 0
+
+    rules = _load_particle_rules()
+    remapped = 0
+    added_refs: list[str] = []
+
+    def _fix_particle(match: re.Match[str]) -> str:
+        nonlocal remapped
+        props = match.group(0)
+        m_eff = re.search(r'"effect_name"\s+"string"\s+"([^"]*)"', props)
+        if not m_eff:
+            return props
+        cur = m_eff.group(1).strip()
+        if not cur:
+            return props
+        resolved = resolve_cs2_particle(cur, cs2_index, rules=rules)
+        if resolved and resolved.lower() != cur.lower():
+            remapped += 1
+            if resolved not in added_refs:
+                added_refs.append(resolved)
+            return _set_kv2_string_prop(props, "effect_name", resolved)
+        return props
+
+    out = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+        r'"classname"\s+"string"\s+"info_particle_system"[^}]*\}',
+        _fix_particle,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+
+    for ref in added_refs:
+        if ref not in out:
+            out = re.sub(
+                r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+                rf'\1\t\t"{ref}",\n',
+                out,
+                count=1,
+            )
+            out = re.sub(rf'("{re.escape(ref)}"),(\s*\])', r"\1\2", out)
+    return out, remapped
+
+
+def patch_surf_entities_kv2(
+    kv2_text: str,
+    *,
+    is_surf_map: bool = False,
+) -> tuple[str, int]:
+    """Fix trigger_teleport landmark/clear flags & smooth curved surf ramp CMapMesh seams."""
+    fixed = 0
+    out = kv2_text
+
+    if '"trigger_teleport"' in out:
+        def _fix_tp(match: re.Match[str]) -> str:
+            nonlocal fixed
+            props = match.group(0)
+            new_props = props
+            m_lm = re.search(r'"landmark"\s+"string"\s+"([^"]*)"', new_props)
+            has_lm = bool(m_lm and m_lm.group(1).strip())
+            if not has_lm:
+                for key in ("UseLandmarkAngles", "uselandmarkangles"):
+                    m_ula = re.search(rf'"{key}"\s+"string"\s+"([^"]*)"', new_props)
+                    if m_ula and m_ula.group(1).strip() == "1":
+                        new_props = _set_kv2_string_prop(new_props, key, "0")
+            new_props = _upsert_kv2_string_prop(new_props, "CheckDestIfClearForPlayer", "0")
+            if new_props != props:
+                fixed += 1
+            return new_props
+
+        out = re.sub(
+            r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+            r'"classname"\s+"string"\s+"trigger_teleport"[^}]*\}',
+            _fix_tp,
+            out,
+            flags=re.DOTALL,
+        )
+
+    if is_surf_map and '"smoothingAngle"' in out:
+        # Raise mesh smoothing angle & disable aggressive physics simplification on surf ramps
+        out_s, n_sm = re.subn(
+            r'"smoothingAngle"\s+"float"\s+"40(?:\.0*)?"',
+            '"smoothingAngle" "float" "60"',
+            out,
+        )
+        if n_sm > 0:
+            out = out_s
+            fixed += n_sm
+
+    return out, fixed
+def set_map_usage_type_kv2(kv2_text: str, usage_type: str = "skybox") -> tuple[str, bool]:
+    """Set `CMapWorld.mapUsageType` (e.g. `standard` -> `skybox`) in a KV2 `.vmap`."""
+    patched, count = re.subn(
+        r'("mapUsageType"\s+"string"\s+)"[^"]*"',
+        rf'\1"{usage_type}"',
+        kv2_text,
+        count=1,
+    )
+    return patched, count > 0
+
+
+def patch_sky_camera_kv2(kv2_text: str, *, scale: int | None = None) -> tuple[str, int]:
+    """Ensure `sky_camera` entities are active (`editorOnly=0`), centered at `0 0 0`, and scaled.
+
+    Valve's `source1import.exe` imports Source 1 `sky_camera` with `"editorOnly" "bool" "1"`,
+    which causes `resourcecompiler.exe` to drop it during compile.
+    """
+    if '"sky_camera"' not in kv2_text:
+        return kv2_text, 0
+
+    out = kv2_text
+    marker = '"CMapEntity"'
+    pos = 0
+    replacements: list[tuple[int, int, str]] = []
+    while True:
+        idx = out.find(marker, pos)
+        if idx == -1:
+            break
+        brace_open = out.find("{", idx)
+        if brace_open == -1:
+            break
+        depth = 0
+        end = -1
+        for i in range(brace_open, len(out)):
+            ch = out[i]
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    end = i + 1
+                    break
+        if end == -1:
+            break
+        blk = out[idx:end]
+        if '"classname" "string" "sky_camera"' in blk:
+            fixed_blk = re.sub(
+                r'("editorOnly"\s+"bool"\s+)"[^"]*"',
+                r'\1"0"',
+                blk,
+            )
+            fixed_blk = re.sub(
+                r'("origin"\s+"vector3"\s+)"[^"]*"',
+                r'\1"0 0 0"',
+                fixed_blk,
+            )
+            fixed_blk = re.sub(
+                r'("angles"\s+"qangle"\s+)"[^"]*"',
+                r'\1"0 0 0"',
+                fixed_blk,
+            )
+            if scale is not None:
+                fixed_blk = _upsert_kv2_string_prop(fixed_blk, "scale", str(scale))
+            replacements.append((idx, end, fixed_blk))
+        pos = end
+
+    for s, e, rep in reversed(replacements):
+        out = out[:s] + rep + out[e:]
+    return out, len(replacements)
+
+
+def inject_skybox_reference_kv2(
+    kv2_text: str,
+    *,
+    target_vmap_rel: str,
+    world_group_id: str = "skyboxWorldGroup0",
+) -> tuple[str, bool]:
+    """Inject Valve's native CS2 `skybox_reference` entity into a main `.vmap`."""
+    if '"classname" "string" "skybox_reference"' in kv2_text:
+        return kv2_text, False
+
+    ref_rel = target_vmap_rel.replace("\\", "/")
+    out = kv2_text
+    if ref_rel not in out:
+        out = re.sub(
+            r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+            rf'\1\t\t"{ref_rel}",\n',
+            out,
+            count=1,
+        )
+        out = re.sub(rf'("{re.escape(ref_rel)}"),(\s*\])', r"\1\2", out)
+
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+    next_node_id = (max(existing_ids) + 1) if existing_ids else 9000
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    entity_blk = (
+        '\t\t\t"CMapEntity"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{next_node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableTargetKeys" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableNames" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"relayPlugData" "DmePlugList"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"names" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"dataTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"plugTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"descriptions" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"connectionsData" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"entity_properties" "EditGameClassProps"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"classname" "string" "skybox_reference"\n'
+        '\t\t\t\t\t"targetname" "string" "cs2port_skybox_reference"\n'
+        '\t\t\t\t\t"vscripts" "string" ""\n'
+        f'\t\t\t\t\t"targetMapName" "string" "{ref_rel}"\n'
+        '\t\t\t\t\t"fixupNames" "string" "0"\n'
+        f'\t\t\t\t\t"worldGroupID" "string" "{world_group_id}"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"hitNormal" "vector3" "0 0 1"\n'
+        '\t\t\t\t"isProceduralEntity" "bool" "0"\n'
+        '\t\t\t\t"origin" "vector3" "0 0 0"\n'
+        '\t\t\t\t"angles" "qangle" "0 0 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        "\t\t\t}"
+    )
+
+    anchor = '"world" "CMapWorld"'
+    world_pos = out.find(anchor)
+    if world_pos == -1:
+        return out, False
+    children_match = re.search(
+        r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+        out[world_pos:],
+    )
+    if not children_match:
+        return out, False
+    insert_at = world_pos + children_match.end()
+    rest = out[insert_at:].lstrip()
+    is_empty_arr = rest.startswith("]")
+    suffix = "\n" if is_empty_arr else ",\n"
+    return out[:insert_at] + entity_blk + suffix + out[insert_at:], True
+
+
+def patch_skybox3d_vmap_kv2(
+    dmxconvert_exe: Path,
+    addon_content_root: Path,
+    sky_map_name: str,
+    *,
+    sky_vmat: str,
+    scale: int = 16,
+    translated_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> bool:
+    """Patch an imported CS2 3D skybox `.vmap` and its prefabs for native compilation.
+
+    Sets `mapUsageType="skybox"`, fixes `sky_camera` (`editorOnly=0`, `0 0 0`, `scale`),
+    patches `env_sky` / `light_environment`, fixes dynamic prop idle anims, and injects
+    1 dedicated LPV covering the miniature 3D skybox so distant buildings & trees render lit.
+    """
+    root_vmap = addon_content_root / "maps" / f"{sky_map_name}.vmap"
+    if not root_vmap.exists():
+        return False
+
+    vmdl_idle_anims = discover_vmdl_default_idle_anims(addon_content_root)
+    prefab_dir = addon_content_root / "maps" / "prefabs" / sky_map_name
+    lighting_vmap = prefab_dir / f"{sky_map_name}_lighting_prefab.vmap"
+    env_vmap = prefab_dir / f"{sky_map_name}_environment_prefab.vmap"
+    cubemaps_vmap = prefab_dir / f"{sky_map_name}_cubemaps_prefab.vmap"
+
+    # 1. Patch lighting prefab (env_sky + light_environment)
+    if lighting_vmap.exists():
+        tmp = lighting_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, lighting_vmap, tmp)
+        txt = tmp.read_text(encoding="utf-8", errors="ignore")
+        txt = patch_lighting_kv2_text(txt, sky_vmat=sky_vmat)
+        txt, _ = patch_sky_camera_kv2(txt, scale=scale)
+        lighting_vmap.write_text(txt, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+
+    # 2. Patch environment prefab (sky_camera editorOnly=0, prop_dynamic idle anims, lights)
+    if env_vmap.exists():
+        tmp = env_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, env_vmap, tmp)
+        txt = tmp.read_text(encoding="utf-8", errors="ignore")
+        txt, _ = patch_sky_camera_kv2(txt, scale=scale)
+        txt, _ = patch_prop_dynamic_anims_kv2(txt, vmdl_idle_anims)
+        txt, _ = patch_environment_lights_kv2(txt, s1_lights=None)
+        env_vmap.write_text(txt, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+
+    # 3. Compute 1 crisp LPV spanning the miniature 3D skybox chamber
+    if translated_bbox is not None:
+        bmin, bmax = translated_bbox
+        pad = 256.0
+        ox, oy, oz = 0.0, 0.0, max(bmin[2] + 32.0, min(bmax[2] - 32.0, 64.0))
+        box_mins = (bmin[0] - pad - ox, bmin[1] - pad - oy, bmin[2] - pad - oz)
+        box_maxs = (bmax[0] + pad - ox, bmax[1] + pad - oy, bmax[2] + pad - oz)
+        max_axis = max(bmax[0] - bmin[0] + 2 * pad, bmax[1] - bmin[1] + 2 * pad)
+        vox = 48.0 if max_axis <= 2400.0 else 108.0
+    else:
+        ox, oy, oz = 0.0, 0.0, 64.0
+        box_mins = (-2048.0, -2048.0, -1024.0)
+        box_maxs = (2048.0, 2048.0, 1024.0)
+        vox = 108.0
+
+    def _inject_sky_lpv(kv2_txt: str) -> str:
+        if "cs2port_skybox3d_lpv" in kv2_txt:
+            return kv2_txt
+        cleaned = _strip_giant_fallback_lpvs(kv2_txt)
+        existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', cleaned)]
+        next_node_id = (max(existing_ids) + 1) if existing_ids else 500
+        lpv_blk = _build_lpv_entity_kv2(
+            node_id=next_node_id,
+            targetname="cs2port_skybox3d_lpv",
+            origin=(ox, oy, oz),
+            box_mins=box_mins,
+            box_maxs=box_maxs,
+            voxel_size=vox,
+            io_level=0,
+            edge_fade="64 64 64",
+            bake_far_z="8192.0",
+            seed=987654321,
+        )
+        world_pos = cleaned.find('"world" "CMapWorld"')
+        if world_pos == -1:
+            return cleaned
+        m = re.search(r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)', cleaned[world_pos:])
+        if not m:
+            return cleaned
+        insert_at = world_pos + m.end()
+        is_empty = cleaned[insert_at:].lstrip().startswith("]")
+        return cleaned[:insert_at] + lpv_blk + ("\n" if is_empty else ",\n") + cleaned[insert_at:]
+
+    if cubemaps_vmap.exists():
+        tmp = cubemaps_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, cubemaps_vmap, tmp)
+        txt = _inject_sky_lpv(tmp.read_text(encoding="utf-8", errors="ignore"))
+        cubemaps_vmap.write_text(txt, encoding="utf-8")
+        tmp.unlink(missing_ok=True)
+
+    # 4. Patch root 3D skybox .vmap: set mapUsageType="skybox", fix any root sky_camera
+    tmp = root_vmap.with_suffix(".kv2.vmap")
+    _convert_vmap_to_kv2(dmxconvert_exe, root_vmap, tmp)
+    root_txt = tmp.read_text(encoding="utf-8", errors="ignore")
+    root_txt, _ = set_map_usage_type_kv2(root_txt, "skybox")
+    root_txt, _ = patch_sky_camera_kv2(root_txt, scale=scale)
+    if not cubemaps_vmap.exists():
+        root_txt = _inject_sky_lpv(root_txt)
+    root_vmap.write_text(root_txt, encoding="utf-8")
+    tmp.unlink(missing_ok=True)
+    return True
+
+
+def patch_imported_vmap_lighting_and_probes(
+    dmxconvert_exe: Path,
+    addon_content_root: Path,
+    map_name: str,
+    ir: MapProjectIR,
+    *,
+    cs2_index: Cs2AssetIndex | None = None,
+    sky_override: str | None = None,
+    raw_vmf: Path | None = None,
+    fix_indoor_lights: bool = True,
+    sound_message_to_event: dict[str, str] | None = None,
+    ze_bridge: ZeBridgeSummary | None = None,
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    skybox_3d_vmap_rel: str | None = None,
+) -> VmapPatchSummary:
+    """Convert imported lighting, environment, audio & cubemap prefabs via dmxconvert and patch."""
+    sky_vmat = select_cs2_sky_material(ir, cs2_index, sky_override=sky_override)
+    summary = VmapPatchSummary(selected_sky_vmat=sky_vmat)
+    vmdl_idle_anims = discover_vmdl_default_idle_anims(addon_content_root)
+    sound_map = sound_message_to_event or {}
+    is_surf_map = ir.meta.map_archetype == "surf_kz"
+
+    prefab_dir = addon_content_root / "maps" / "prefabs" / map_name
+    lighting_vmap = prefab_dir / f"{map_name}_lighting_prefab.vmap"
+    env_vmap = prefab_dir / f"{map_name}_environment_prefab.vmap"
+    audio_vmap = prefab_dir / f"{map_name}_audio_prefab.vmap"
+    gameplay_vmap = prefab_dir / f"{map_name}_gameplay.vmap"
+    cubemaps_vmap = prefab_dir / f"{map_name}_cubemaps_prefab.vmap"
+
+    if lighting_vmap.exists():
+        tmp_kv2 = lighting_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, lighting_vmap, tmp_kv2)
+        patched = patch_lighting_kv2_text(
+            tmp_kv2.read_text(encoding="utf-8", errors="ignore"), sky_vmat=sky_vmat
+        )
+        patched, n_lm_vols = inject_lightmap_res_volumes_kv2(
+            patched, ir, exclude_bbox=exclude_bbox
+        )
+        lighting_vmap.write_text(patched, encoding="utf-8")
+        tmp_kv2.unlink(missing_ok=True)
+        summary.patched_lighting_prefab = True
+        summary.injected_lightmap_res_volumes = n_lm_vols
+
+    converted_sound_targets: set[str] = set()
+    if audio_vmap.exists() and sound_map:
+        tmp_kv2 = audio_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, audio_vmap, tmp_kv2)
+        audio_text = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
+        audio_text, n_snd, targets = patch_audio_entities_kv2(audio_text, sound_map)
+        converted_sound_targets.update(targets)
+        audio_text, n_io = rewrite_soundevent_connections_kv2(audio_text, converted_sound_targets)
+        if n_snd > 0 or n_io > 0:
+            audio_vmap.write_text(audio_text, encoding="utf-8")
+            summary.converted_soundevents += n_snd
+            summary.rewritten_sound_io += n_io
+        tmp_kv2.unlink(missing_ok=True)
+
+    if env_vmap.exists():
+        s1_lights = (
+            extract_vmf_s1_lights(raw_vmf) if (fix_indoor_lights and raw_vmf is not None) else None
+        )
+        tmp_kv2 = env_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, env_vmap, tmp_kv2)
+        env_text = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
+        n_fixed = 0
+        if fix_indoor_lights:
+            env_text, n_fixed = patch_environment_lights_kv2(env_text, s1_lights=s1_lights)
+        env_text, n_props = patch_prop_dynamic_anims_kv2(env_text, vmdl_idle_anims)
+        env_text, n_beams = patch_beam_entities_kv2(env_text)
+        env_text, n_parts = patch_particle_entities_kv2(env_text, cs2_index=cs2_index)
+        env_text, n_surf = patch_surf_entities_kv2(env_text, is_surf_map=is_surf_map)
+        n_snd = 0
+        if sound_map:
+            env_text, n_snd, targets = patch_audio_entities_kv2(env_text, sound_map)
+            converted_sound_targets.update(targets)
+        env_text, n_io = rewrite_soundevent_connections_kv2(env_text, converted_sound_targets)
+        n_ze_io = 0
+        if ze_bridge and ze_bridge.enabled:
+            env_text, _, n_ze_io = patch_ze_bridge_kv2(env_text, ze_bridge, inject_entities=False)
+        if (
+            n_fixed > 0
+            or n_props > 0
+            or n_beams > 0
+            or n_parts > 0
+            or n_surf > 0
+            or n_snd > 0
+            or n_io > 0
+            or n_ze_io > 0
+        ):
+            env_vmap.write_text(env_text, encoding="utf-8")
+            summary.patched_environment_lights = n_fixed > 0
+            summary.fixed_env_lights = n_fixed
+            summary.fixed_prop_dynamic_anims += n_props
+            summary.fixed_beam_entities += n_beams
+            summary.remapped_particles += n_parts
+            summary.fixed_surf_entities += n_surf
+            summary.converted_soundevents += n_snd
+            summary.rewritten_sound_io += n_io
+            summary.rewritten_ze_hud_io += n_ze_io
+        tmp_kv2.unlink(missing_ok=True)
+
+    if gameplay_vmap.exists():
+        tmp_kv2 = gameplay_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, gameplay_vmap, tmp_kv2)
+        gp_text = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
+        gp_text, n_gp_props = patch_prop_dynamic_anims_kv2(gp_text, vmdl_idle_anims)
+        gp_text, n_gp_beams = patch_beam_entities_kv2(gp_text)
+        gp_text, n_gp_parts = patch_particle_entities_kv2(gp_text, cs2_index=cs2_index)
+        gp_text, n_gp_surf = patch_surf_entities_kv2(gp_text, is_surf_map=is_surf_map)
+        n_gp_snd = 0
+        if sound_map:
+            gp_text, n_gp_snd, targets = patch_audio_entities_kv2(gp_text, sound_map)
+            converted_sound_targets.update(targets)
+        gp_text, n_gp_io = rewrite_soundevent_connections_kv2(gp_text, converted_sound_targets)
+        n_ze_ent, n_ze_io = 0, 0
+        if ze_bridge and ze_bridge.enabled:
+            gp_text, n_ze_ent, n_ze_io = patch_ze_bridge_kv2(
+                gp_text, ze_bridge, inject_entities=True
+            )
+        if (
+            n_gp_props > 0
+            or n_gp_beams > 0
+            or n_gp_parts > 0
+            or n_gp_surf > 0
+            or n_gp_snd > 0
+            or n_gp_io > 0
+            or n_ze_ent > 0
+            or n_ze_io > 0
+        ):
+            gameplay_vmap.write_text(gp_text, encoding="utf-8")
+            summary.fixed_prop_dynamic_anims += n_gp_props
+            summary.fixed_beam_entities += n_gp_beams
+            summary.remapped_particles += n_gp_parts
+            summary.fixed_surf_entities += n_gp_surf
+            summary.converted_soundevents += n_gp_snd
+            summary.rewritten_sound_io += n_gp_io
+            summary.injected_ze_bridge_entities += n_ze_ent
+            summary.rewritten_ze_hud_io += n_ze_io
+        tmp_kv2.unlink(missing_ok=True)
+
+    if cubemaps_vmap.exists():
+        tmp_kv2 = cubemaps_vmap.with_suffix(".kv2.vmap")
+        _convert_vmap_to_kv2(dmxconvert_exe, cubemaps_vmap, tmp_kv2)
+        patched, count = inject_global_light_probe_kv2(
+            tmp_kv2.read_text(encoding="utf-8", errors="ignore"),
+            ir,
+            exclude_bbox=exclude_bbox,
+        )
+        cubemaps_vmap.write_text(patched, encoding="utf-8")
+        tmp_kv2.unlink(missing_ok=True)
+        summary.injected_global_probe = count > 0
+        summary.injected_probe_count = count
+
+    if skybox_3d_vmap_rel:
+        main_vmap = addon_content_root / "maps" / f"{map_name}.vmap"
+        if main_vmap.exists():
+            tmp_kv2 = main_vmap.with_suffix(".kv2.vmap")
+            _convert_vmap_to_kv2(dmxconvert_exe, main_vmap, tmp_kv2)
+            patched_main, sky_injected = inject_skybox_reference_kv2(
+                tmp_kv2.read_text(encoding="utf-8", errors="ignore"),
+                target_vmap_rel=skybox_3d_vmap_rel,
+            )
+            if sky_injected:
+                main_vmap.write_text(patched_main, encoding="utf-8")
+            tmp_kv2.unlink(missing_ok=True)
+            summary.skybox_3d_injected = sky_injected
+
+    return summary

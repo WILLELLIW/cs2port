@@ -1,0 +1,50 @@
+versioninfo
+{
+	"editorversion" "400"
+	"editorbuild" "8419"
+	"mapversion" "1"
+	"formatversion" "100"
+	"prefab" "0"
+}
+world
+{
+	"id" "1"
+	"mapversion" "1"
+	"classname" "worldspawn"
+	"skyname" "sky_dust"
+}
+entity
+{
+	"id" "20"
+	"classname" "light_environment"
+	"angles" "0 45 0"
+	"pitch" "-55"
+	"_light" "255 244 214 600"
+	"_ambient" "160 180 210 120"
+	"origin" "0 0 256"
+}
+entity
+{
+	"id" "21"
+	"classname" "env_cubemap"
+	"origin" "0 0 64"
+}
+entity
+{
+	"id" "22"
+	"classname" "func_bomb_target"
+	"targetname" "site_a"
+	"origin" "256 0 32"
+}
+entity
+{
+	"id" "23"
+	"classname" "info_player_terrorist"
+	"origin" "-256 0 16"
+}
+entity
+{
+	"id" "24"
+	"classname" "info_player_counterterrorist"
+	"origin" "256 64 16"
+}

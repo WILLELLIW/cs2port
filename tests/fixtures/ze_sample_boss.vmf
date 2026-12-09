@@ -1,0 +1,150 @@
+versioninfo
+{
+	"editorversion" "400"
+	"editorbuild" "8419"
+	"mapversion" "1"
+	"formatversion" "100"
+	"prefab" "0"
+}
+world
+{
+	"id" "1"
+	"mapversion" "1"
+	"classname" "worldspawn"
+	"skyname" "sky_cs15_daylight01_hdr"
+	solid
+	{
+		"id" "2"
+		side
+		{
+			"id" "1"
+			"plane" "(-512 512 0) (512 512 0) (512 -512 0)"
+			"material" "DEV/DEV_MEASUREGENERIC01B"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 -1 0 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "2"
+			"plane" "(-512 -512 -64) (512 -512 -64) (512 512 -64)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 -1 0 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "3"
+			"plane" "(-512 512 -64) (-512 512 0) (-512 -512 0)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[0 1 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "4"
+			"plane" "(512 512 0) (512 512 -64) (512 -512 -64)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[0 1 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "5"
+			"plane" "(512 512 -64) (512 512 0) (-512 512 0)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "6"
+			"plane" "(512 -512 0) (512 -512 -64) (-512 -512 -64)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+	}
+}
+entity
+{
+	"id" "10"
+	"classname" "point_servercommand"
+	"targetname" "cmd_srv"
+	"origin" "0 0 64"
+}
+entity
+{
+	"id" "11"
+	"classname" "game_ui"
+	"targetname" "item_ui_01"
+	"origin" "32 0 64"
+}
+entity
+{
+	"id" "12"
+	"classname" "logic_script"
+	"targetname" "boss_script"
+	"vscripts" "boss_ai.nut"
+	"origin" "64 0 64"
+}
+entity
+{
+	"id" "13"
+	"classname" "func_illusionary"
+	"targetname" "fake_bridge"
+	"origin" "128 0 16"
+}
+entity
+{
+	"id" "14"
+	"classname" "phys_thruster"
+	"targetname" "boss_thruster"
+	"origin" "128 128 64"
+}
+entity
+{
+	"id" "15"
+	"classname" "trigger_once"
+	"targetname" "trig_stage1"
+	"origin" "0 128 32"
+	connections
+	{
+		"OnStartTouch" "cmd_srv,Command,say Hold 20 seconds!,0,-1"
+		"OnStartTouch" "boss_script,RunScriptCode,StartBossFight(),2,-1"
+		"OnStartTouch" "missing_door_01,Open,,20,1"
+	}
+}
+entity
+{
+	"id" "16"
+	"classname" "info_particle_system"
+	"targetname" "fx_flame"
+	"effect_name" "custom_fire_ring"
+	"origin" "0 -128 32"
+}
+entity
+{
+	"id" "17"
+	"classname" "ambient_generic"
+	"targetname" "bgm_boss"
+	"message" "music/ze_custom/boss_theme.mp3"
+	"origin" "0 -64 64"
+}

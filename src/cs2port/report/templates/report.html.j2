@@ -1,0 +1,255 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>cs2port 体检报告 — {{ ir.meta.map_name }}</title>
+<style>
+  :root {
+    --bg: #f8fafc;
+    --card: #ffffff;
+    --text: #0f172a;
+    --muted: #475569;
+    --border: #e2e8f0;
+    --err-bg: #fef2f2; --err-fg: #b91c1c; --err-bd: #fecaca;
+    --warn-bg: #fffbeb; --warn-fg: #b45309; --warn-bd: #fde68a;
+    --info-bg: #eff6ff; --info-fg: #1d4ed8; --info-bd: #bfdbfe;
+    --ok-bg: #ecfdf5; --ok-fg: #047857;
+    --accent: #0f172a;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; padding: 28px 20px 64px;
+    background: var(--bg); color: var(--text);
+    font-family: "Microsoft YaHei", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    line-height: 1.55;
+  }
+  .container { max-width: 1180px; margin: 0 auto; }
+  header {
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline;
+    gap: 12px; border-bottom: 1px solid var(--border); padding-bottom: 16px; margin-bottom: 24px;
+  }
+  header h1 { margin: 0; font-size: 24px; font-weight: 700; }
+  .badge {
+    display: inline-block; padding: 2px 10px; border-radius: 999px;
+    font-size: 12px; font-weight: 600; background: #e2e8f0; color: #1e293b;
+  }
+  .badge-ze { background: #fae8ff; color: #86198f; }
+  .badge-surf { background: #e0f2fe; color: #0369a1; }
+  .badge-comp { background: #dcfce7; color: #15803d; }
+  .meta-line { color: var(--muted); font-size: 13px; margin-top: 4px; word-break: break-all; }
+  .grid {
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px; margin-bottom: 24px;
+  }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+  }
+  .kpi-label { font-size: 12px; color: var(--muted); }
+  .kpi-val { font-size: 26px; font-weight: 700; margin-top: 4px; }
+  .kpi-err .kpi-val { color: var(--err-fg); }
+  .kpi-warn .kpi-val { color: var(--warn-fg); }
+  .kpi-info .kpi-val { color: var(--info-fg); }
+  section {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    padding: 18px 20px; margin-bottom: 20px;
+  }
+  section h2 { margin: 0 0 14px; font-size: 17px; border-left: 3px solid var(--accent); padding-left: 10px; }
+  .toolbar { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; align-items: center; }
+  .btn {
+    border: 1px solid var(--border); background: #fff; color: var(--text);
+    padding: 5px 12px; border-radius: 6px; font-size: 13px; cursor: pointer;
+  }
+  .btn.active { background: var(--accent); color: #fff; border-color: var(--accent); }
+  .search {
+    margin-left: auto; min-width: 220px; padding: 6px 10px;
+    border: 1px solid var(--border); border-radius: 6px; font-size: 13px;
+  }
+  .diag-list { display: flex; flex-direction: column; gap: 10px; }
+  .diag {
+    border: 1px solid var(--border); border-left-width: 4px; border-radius: 8px; padding: 12px 14px;
+  }
+  .diag.error { background: var(--err-bg); border-color: var(--err-bd); border-left-color: var(--err-fg); }
+  .diag.warn { background: var(--warn-bg); border-color: var(--warn-bd); border-left-color: var(--warn-fg); }
+  .diag.info { background: var(--info-bg); border-color: var(--info-bd); border-left-color: var(--info-fg); }
+  .diag-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 12px; margin-bottom: 4px; }
+  .tag { padding: 1px 7px; border-radius: 4px; font-weight: 600; font-family: ui-monospace, Consolas, monospace; }
+  .tag.error { background: var(--err-fg); color: #fff; }
+  .tag.warn { background: var(--warn-fg); color: #fff; }
+  .tag.info { background: var(--info-fg); color: #fff; }
+  .tag-cat { background: #e2e8f0; color: #334155; }
+  .diag-msg { font-size: 14px; }
+  .diag-hint { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 8px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }
+  th { background: #f1f5f9; font-weight: 600; color: #334155; }
+  code { background: #f1f5f9; padding: 1px 5px; border-radius: 4px; font-family: ui-monospace, Consolas, monospace; font-size: 12px; }
+  .empty { color: var(--muted); font-size: 13px; padding: 10px 0; }
+  .pill-high { background: var(--err-bg); color: var(--err-fg); border: 1px solid var(--err-bd); padding: 1px 7px; border-radius: 4px; font-weight: 600; }
+  .pill-medium { background: var(--warn-bg); color: var(--warn-fg); border: 1px solid var(--warn-bd); padding: 1px 7px; border-radius: 4px; font-weight: 600; }
+  .pill-low { background: var(--ok-bg); color: var(--ok-fg); padding: 1px 7px; border-radius: 4px; font-weight: 600; }
+</style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>
+        {{ ir.meta.map_name }}
+        <span class="badge {% if ir.meta.map_archetype == 'ze' %}badge-ze{% elif ir.meta.map_archetype == 'surf_kz' %}badge-surf{% elif ir.meta.map_archetype == 'competitive' %}badge-comp{% endif %}">
+          {{ ir.meta.map_archetype }}
+        </span>
+        <span class="badge">{{ ir.meta.source_format | upper }}{% if ir.meta.bsp_version %} v{{ ir.meta.bsp_version }}{% endif %}</span>
+      </h1>
+      <div class="meta-line">源文件：<code>{{ ir.meta.source_path }}</code></div>
+    </div>
+    <div class="meta-line">cs2port IR v{{ ir.meta.schema_version }}</div>
+  </header>
+
+  <div class="grid">
+    <div class="kpi kpi-err"><div class="kpi-label">阻断错误 (Error)</div><div class="kpi-val">{{ summary.error }}</div></div>
+    <div class="kpi kpi-warn"><div class="kpi-label">需关注警告 (Warn)</div><div class="kpi-val">{{ summary.warn }}</div></div>
+    <div class="kpi kpi-info"><div class="kpi-label">提示信息 (Info)</div><div class="kpi-val">{{ summary.info }}</div></div>
+    <div class="kpi"><div class="kpi-label">实体 / I/O 连接</div><div class="kpi-val">{{ ir.entities.nodes | length }} / {{ ir.entities.connections | length }}</div></div>
+    <div class="kpi"><div class="kpi-label">I/O 断链数</div><div class="kpi-val">{{ ir.entities.dangling_connection_count }}</div></div>
+    <div class="kpi"><div class="kpi-label">资产 / 材质数</div><div class="kpi-val">{{ ir.assets | length }} / {{ ir.materials | length }}</div></div>
+    <div class="kpi"><div class="kpi-label">VScript 脚本数</div><div class="kpi-val">{{ ir.scripts | length }}</div></div>
+    <div class="kpi"><div class="kpi-label">ZE 复杂度指标</div><div class="kpi-val">{{ ir.entities.ze_indicator_score }}</div></div>
+  </div>
+
+  <section>
+    <h2>体检诊断清单（共 {{ ir.diagnostics | length }} 条）</h2>
+    <div class="toolbar">
+      <button class="btn active" data-sev="all">全部 ({{ ir.diagnostics | length }})</button>
+      <button class="btn" data-sev="error">错误 ({{ summary.error }})</button>
+      <button class="btn" data-sev="warn">警告 ({{ summary.warn }})</button>
+      <button class="btn" data-sev="info">提示 ({{ summary.info }})</button>
+      <select id="catFilter" class="btn">
+        <option value="all">全部类别</option>
+        {% for cat in categories %}
+        <option value="{{ cat }}">{{ cat }}</option>
+        {% endfor %}
+      </select>
+      <input id="searchBox" class="search" type="search" placeholder="搜索实体名、规则码、关键词...">
+    </div>
+    <div class="diag-list" id="diagList">
+      {% for d in ir.diagnostics %}
+      <div class="diag {{ d.severity }}" data-sev="{{ d.severity }}" data-cat="{{ d.category }}" data-text="{{ (d.code ~ ' ' ~ d.message ~ ' ' ~ (d.entity_ref or '') ~ ' ' ~ (d.asset_ref or '') ~ ' ' ~ (d.fix_hint or '')) | lower }}">
+        <div class="diag-head">
+          <span class="tag {{ d.severity }}">{{ d.severity | upper }}</span>
+          <span class="tag tag-cat">{{ d.category }}</span>
+          <code>{{ d.code }}</code>
+          {% if d.entity_ref %}<span>实体：<code>{{ d.entity_ref }}</code></span>{% endif %}
+          {% if d.asset_ref %}<span>资产：<code>{{ d.asset_ref }}</code></span>{% endif %}
+        </div>
+        <div class="diag-msg">{{ d.message }}</div>
+        {% if d.fix_hint %}<div class="diag-hint">建议：{{ d.fix_hint }}</div>{% endif %}
+      </div>
+      {% else %}
+      <div class="empty">未发现移植风险项。</div>
+      {% endfor %}
+    </div>
+  </section>
+
+  <section>
+    <h2>VScript → cs_script (TypeScript) 迁移评估</h2>
+    {% if ir.scripts %}
+    <table>
+      <thead><tr><th>脚本路径</th><th>来源</th><th>行数</th><th>风险</th><th>挂载实体</th><th>检出敏感 API</th></tr></thead>
+      <tbody>
+      {% for s in ir.scripts %}
+        <tr>
+          <td><code>{{ s.path }}</code></td>
+          <td>{{ s.origin }}</td>
+          <td>{{ s.line_count }}</td>
+          <td><span class="pill-{{ s.risk_level }}">{{ s.risk_level }}</span></td>
+          <td>{{ s.attached_entities | join(', ') or '-' }}</td>
+          <td>{{ s.detected_apis | join(', ') or '-' }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty">地图未检出 Squirrel VScript 脚本。</div>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>光照与 CS2 探针规划</h2>
+    <table>
+      <thead><tr><th>项目</th><th>检测结果</th></tr></thead>
+      <tbody>
+        <tr><td>太阳光 (`light_environment`)</td><td>{{ '有' if ir.lighting.has_light_environment else '缺失' }}{% if ir.lighting.sun_angles %} (angles={{ ir.lighting.sun_angles }}, pitch={{ ir.lighting.sun_pitch }}){% endif %}</td></tr>
+        <tr><td>天空盒 (`skyname`)</td><td><code>{{ ir.lighting.skybox_name or '未指定' }}</code></td></tr>
+        <tr><td>点光源 / 聚光灯 / Cubemap</td><td>{{ ir.lighting.point_light_count }} / {{ ir.lighting.spot_light_count }} / {{ ir.lighting.cubemap_count }}（cubemap 来源：{{ ir.lighting.cubemap_source }}）{% if ir.meta.source_format == 'bsp' %}<br><span class="meta-line">编译版 BSP 中未命名光源已被 vrad 烘焙进光照贴图并从实体表删除，光源实体数仅供参考。</span>{% endif %}</td></tr>
+        <tr><td>烘焙光照贴图数据</td><td>{{ '%.1f' | format(ir.lighting.lightmap_bytes / 1048576) }} MB</td></tr>
+        <tr><td>已规划默认 CS2 反射探针</td><td>{{ ir.lighting.generated_probes | length }} 个{% if ir.lighting.generated_probes %}（主探针中心 {{ ir.lighting.generated_probes[0].origin }}）{% endif %}</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <section>
+    <h2>资产分类统计</h2>
+    {% if asset_stats %}
+    <table>
+      <thead><tr><th>类型</th><th>总数</th><th>内嵌 pakfile</th><th>映射至 CS2 原生</th><th>仍未解析</th></tr></thead>
+      <tbody>
+      {% for row in asset_stats %}
+        <tr>
+          <td><code>{{ row.kind }}</code></td>
+          <td>{{ row.total }}</td>
+          <td>{{ row.embedded }}</td>
+          <td>{{ row.native }}</td>
+          <td>{{ row.unresolved }}</td>
+        </tr>
+      {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <div class="empty">暂无资产记录。</div>
+    {% endif %}
+  </section>
+
+  <section>
+    <h2>高频实体分布（Top 20）</h2>
+    <table>
+      <thead><tr><th>实体类名 (classname)</th><th>数量</th></tr></thead>
+      <tbody>
+      {% for cls, cnt in top_entities %}
+        <tr><td><code>{{ cls }}</code></td><td>{{ cnt }}</td></tr>
+      {% endfor %}
+      </tbody>
+    </table>
+  </section>
+</div>
+<script>
+(function() {
+  let activeSev = "all";
+  const btns = document.querySelectorAll(".toolbar .btn[data-sev]");
+  const catSel = document.getElementById("catFilter");
+  const searchBox = document.getElementById("searchBox");
+  const cards = document.querySelectorAll("#diagList .diag");
+
+  function applyFilter() {
+    const cat = catSel.value;
+    const q = searchBox.value.trim().toLowerCase();
+    cards.forEach(el => {
+      const okSev = activeSev === "all" || el.dataset.sev === activeSev;
+      const okCat = cat === "all" || el.dataset.cat === cat;
+      const okQ = !q || el.dataset.text.includes(q);
+      el.style.display = (okSev && okCat && okQ) ? "" : "none";
+    });
+  }
+
+  btns.forEach(b => b.addEventListener("click", () => {
+    btns.forEach(x => x.classList.remove("active"));
+    b.classList.add("active");
+    activeSev = b.dataset.sev;
+    applyFilter();
+  }));
+  catSel.addEventListener("change", applyFilter);
+  searchBox.addEventListener("input", applyFilter);
+})();
+</script>
+</body>
+</html>

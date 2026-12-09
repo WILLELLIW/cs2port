@@ -1,0 +1,182 @@
+# Declarative Source 1 -> CS2 entity audit and migration rules.
+# Informed by Valve's CS2 import_scripts/source1import_map_entityexclusionlist.txt
+# plus community ZE / Surf / Competitive migration pitfalls.
+
+version: "0.1"
+
+valve_excluded_entities:
+  # Entities dropped by Valve's official source1import exclusion list.
+  - classname: color_correction
+    action: remove
+    severity: info
+    reason: "CS2 replaces Source 1 color_correction with post_processing_volume."
+    fix_hint: "如需调色，请在 CS2 中改用 post_processing_volume 配合 LUT。"
+  - classname: env_tonemap_controller
+    action: remove
+    severity: info
+    reason: "Source 1 HDR tonemap controller is obsolete in CS2."
+    fix_hint: "在 CS2 中改用 env_sky 与 post_processing_volume 曝光参数。"
+  - classname: postprocess_controller
+    action: remove
+    severity: info
+    reason: "Replaced by post_processing_volume in CS2."
+    fix_hint: "替换为 post_processing_volume。"
+  - classname: func_viscluster
+    action: remove
+    severity: info
+    reason: "Source 2 visibility uses baked Vis meshes rather than Source 1 visclusters."
+    fix_hint: "删除即可；复杂大图建议在 Hammer 2 中整理大块结构网格优化 Vis。"
+  - classname: func_areaportal
+    action: remove
+    severity: warn
+    reason: "Areaportals do not exist in Source 2."
+    fix_hint: "删除后请进游戏检查原本靠 areaportal 遮挡区域的帧率。"
+  - classname: func_areaportalwindow
+    action: remove
+    severity: warn
+    reason: "Areaportal windows do not exist in Source 2."
+    fix_hint: "删除后检查远景遮挡与帧率。"
+  - classname: func_occluder
+    action: remove
+    severity: info
+    reason: "Source 1 occluders are dropped in Source 2."
+    fix_hint: "在 CS2 中由 Vis 烘焙接管，必要时检查模型淡出距离。"
+  - classname: env_lightglow
+    action: remove
+    severity: info
+    reason: "Excluded by source1import; glow sprites need CS2 particle/light review."
+    fix_hint: "如为关键视觉提示光晕，改用 CS2 粒子或点光源。"
+  - classname: shadow_control
+    action: remove
+    severity: info
+    reason: "Dynamic sun shadows are driven directly by light_environment in CS2."
+    fix_hint: "删除并在 light_environment 中调整阴影角度与柔和度。"
+  - classname: water_lod_control
+    action: remove
+    severity: info
+    reason: "Obsolete water LOD entity in Source 2."
+    fix_hint: "删除，水体渲染参数移至 CS2 水体 .vmat 材质。"
+  - classname: func_illusionary
+    action: replace_class
+    target_classname: func_brush
+    severity: warn
+    reason: "func_illusionary is excluded by source1import; convert to non-solid func_brush."
+    fix_hint: "转为 func_brush 并将 Solidity 设为 Never Solid。"
+  - classname: fog_volume
+    action: remove
+    severity: info
+    reason: "Source 1 fog_volume is replaced by env_gradient_fog / env_cubemap_fog."
+    fix_hint: "改用 env_gradient_fog 或 env_cubemap_fog。"
+  - classname: func_precipitation
+    action: manual_review
+    severity: warn
+    reason: "Legacy rain/snow brush entity is excluded in CS2."
+    fix_hint: "在 CS2 中改用 info_particle_system 天气粒子。"
+  - classname: point_spotlight
+    action: manual_review
+    severity: info
+    reason: "Excluded by source1import."
+    fix_hint: "改用 light_spot 开启体积雾/光束效果。"
+  - classname: func_dustmotes
+    action: remove
+    severity: info
+    reason: "Excluded by source1import."
+    fix_hint: "如需要灰尘氛围改用 CS2 环境粒子。"
+  - classname: info_lighting
+    action: remove
+    severity: info
+    reason: "Source 1 static prop lighting origin override is obsolete in CS2."
+    fix_hint: "删除，CS2 依靠光照贴图与 env_combined_light_probe_volume。"
+  - classname: env_detail_controller
+    action: remove
+    severity: info
+    reason: "Detail prop fade controller is obsolete in Source 2."
+    fix_hint: "删除即可。"
+  - classname: info_no_dynamic_shadow
+    action: remove
+    severity: info
+    reason: "Obsolete in CS2."
+    fix_hint: "在具体网格/模型属性中关闭阴影投射。"
+
+ze_critical_entities:
+  # Entities heavily used by CS:GO ZE / Minigame / Jailbreak maps that break or change in CS2.
+  - classname: game_ui
+    action: manual_review
+    severity: error
+    reason: "game_ui player input hijacking is broken/unsupported in CS2 (commonly used for ZE items/vehicles)."
+    fix_hint: "使用 CS2 cs_script (point_script) 监听玩家按键或社区服插件替代。"
+  - classname: point_servercommand
+    action: manual_review
+    severity: error
+    reason: "Many CS:GO console commands sent via point_servercommand are restricted, renamed, or removed in CS2."
+    fix_hint: "逐条核对 Command 参数；地图内消息和规则建议迁移至 point_script (cs_script) 或 custom_hud_layout。"
+  - classname: point_clientcommand
+    action: manual_review
+    severity: error
+    reason: "point_clientcommand is restricted or non-functional in CS2."
+    fix_hint: "移除客户端指令强推，改用 cs_script 或原生声音/HUD 实体。"
+  - classname: game_text
+    action: manual_review
+    severity: warn
+    reason: "game_text rendering differs or fails in CS2 HUD."
+    fix_hint: "推荐迁移至 CS2 custom_hud_layout + point_script，或使用 point_worldtext。"
+  - classname: env_hudhint
+    action: manual_review
+    severity: warn
+    reason: "env_hudhint is unreliable in CS2."
+    fix_hint: "迁移至 custom_hud_layout 或 game_text/cs_script 提示。"
+  - classname: point_viewcontrol
+    action: manual_review
+    severity: warn
+    reason: "Camera lock behavior changed in CS2 and can trap players if not released."
+    fix_hint: "在 CS2 中实测相机切换与解除触发器，或改用 point_camera。"
+  - classname: phys_thruster
+    action: manual_review
+    severity: warn
+    reason: "Rubikon physics engine in CS2 uses different mass/force scaling than Havok (Source 1)."
+    fix_hint: "ZE BOSS/载具推进器必须在 CS2 Rubikon 物理下重新标定推力与阻尼。"
+  - classname: func_physbox_multiplayer
+    action: replace_class
+    target_classname: func_physbox
+    severity: warn
+    reason: "func_physbox_multiplayer should be consolidated to func_physbox and re-tested under Rubikon."
+    fix_hint: "转为 func_physbox 并复测质量、碰撞组和卡人问题。"
+  - classname: trigger_push
+    action: rewrite_kv
+    severity: info
+    reason: "trigger_push force scaling and player ground friction behave slightly differently in CS2."
+    fix_hint: "进图复测推力速度和跳跃脱离手感，ZE 断后/推力机关常需微调 speed。"
+  - classname: env_entity_maker
+    action: manual_review
+    severity: info
+    reason: "ZE template spawner; verify referenced point_template entities and spawned targetname fixups."
+    fix_hint: "检查关联的 point_template 与衍生实体 I/O 命名规则。"
+  - classname: point_template
+    action: manual_review
+    severity: info
+    reason: "ZE template source; check nested entity names and spawn flags in CS2."
+    fix_hint: "核对 Template01..16 引用的实体是否存在于当前地图。"
+  - classname: info_particle_system
+    action: manual_review
+    severity: warn
+    reason: "Source 1 .pcf particles are incompatible with CS2 .vpcf particles and must be converted or replaced."
+    fix_hint: "自定义粒子需用粒子工具转换或替换为 CS2 原生 .vpcf。"
+  - classname: ambient_generic
+    action: rewrite_kv
+    severity: info
+    reason: "CS2 uses SoundEvents (.vsndevts) rather than raw Source 1 sound paths."
+    fix_hint: "自定义音频需打包为 .vsnd 并在 soundevents 文件中注册事件名。"
+
+ze_indicator_classes:
+  - point_template
+  - env_entity_maker
+  - game_ui
+  - phys_thruster
+  - func_movelinear
+  - func_tracktrain
+  - path_track
+  - logic_case
+  - math_counter
+  - filter_activator_name
+  - weapon_elite
+  - trigger_push

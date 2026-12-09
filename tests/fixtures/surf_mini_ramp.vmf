@@ -1,0 +1,111 @@
+versioninfo
+{
+	"editorversion" "400"
+	"editorbuild" "8869"
+	"mapversion" "1"
+	"formatversion" "100"
+	"prefab" "0"
+}
+world
+{
+	"id" "1"
+	"mapversion" "1"
+	"classname" "worldspawn"
+	"skyname" "sky_cs15_daylight01_hdr"
+	solid
+	{
+		"id" "2"
+		side
+		{
+			"id" "1"
+			"plane" "(0 0 0) (128 0 0) (128 512 0)"
+			"material" "METAL/METALWALL031A"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 -1 0 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "2"
+			"plane" "(128 0 0) (128 0 128) (128 512 128)"
+			"material" "METAL/METALWALL031A"
+			"uaxis" "[0 1 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "3"
+			"plane" "(0 0 0) (0 512 0) (128 512 128)"
+			"material" "METAL/METALWALL031A"
+			"uaxis" "[0 1 0 0] 0.25"
+			"vaxis" "[0.707 0 -0.707 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "4"
+			"plane" "(0 0 0) (128 0 128) (128 0 0)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+		side
+		{
+			"id" "5"
+			"plane" "(128 512 0) (128 512 128) (0 512 0)"
+			"material" "TOOLS/TOOLSNODRAW"
+			"uaxis" "[1 0 0 0] 0.25"
+			"vaxis" "[0 0 -1 0] 0.25"
+			"rotation" "0"
+			"lightmapscale" "16"
+			"smoothing_groups" "0"
+		}
+	}
+}
+entity
+{
+	"id" "10"
+	"classname" "light_environment"
+	"_light" "255 250 240 600"
+	"origin" "0 0 320"
+}
+entity
+{
+	"id" "11"
+	"classname" "info_player_counterterrorist"
+	"origin" "-64 64 160"
+}
+entity
+{
+	"id" "12"
+	"classname" "info_teleport_destination"
+	"targetname" "stage1_start"
+	"origin" "-64 64 160"
+}
+entity
+{
+	"id" "13"
+	"classname" "trigger_teleport"
+	"targetname" "fail_tp"
+	"target" "stage1_start"
+	"origin" "0 256 -128"
+}
+entity
+{
+	"id" "14"
+	"classname" "trigger_push"
+	"targetname" "boost_pad"
+	"speed" "950"
+	"pushdir" "0 90 0"
+	"origin" "64 512 64"
+}

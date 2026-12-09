@@ -1,0 +1,100 @@
+# Declarative CS:GO / HL2 -> CS2 native material mapping rules.
+# Every target path is verified against the local CS2 VPK index at runtime.
+
+version: "0.1"
+
+exact:
+  materials/tools/toolsnodraw.vmt: materials/tools/toolsnodraw.vmat
+  materials/tools/toolsclip.vmt: materials/tools/toolsclip.vmat
+  materials/tools/toolsplayerclip.vmt: materials/tools/toolsplayerclip.vmat
+  materials/tools/toolstrigger.vmt: materials/tools/toolstrigger.vmat
+  materials/tools/toolsskybox.vmt: materials/tools/toolsskybox.vmat
+  materials/tools/toolsblack.vmt: materials/tools/toolsblack.vmat
+  materials/tools/toolsinvisible.vmt: materials/tools/toolsinvisible.vmat
+  materials/tools/toolsblocklight.vmt: materials/tools/toolsblocklight.vmat
+  materials/tools/toolsblockbullets.vmt: materials/tools/toolsblockbullets_cs.vmat
+  materials/tools/toolsnpcclip.vmt: materials/tools/toolsnpcclip.vmat
+  materials/tools/toolsareaportal.vmt: materials/tools/toolsnodraw.vmat
+  materials/tools/toolsoccluder.vmt: materials/tools/toolsnodraw.vmat
+  materials/tools/toolshint.vmt: materials/tools/toolsnodraw.vmat
+  materials/tools/toolsskip.vmt: materials/tools/toolsnodraw.vmat
+  # Note: dev_water* materials are intentionally NOT forced in `exact:` so Tier 3 generates
+  # clean animated csgo_water.vfx materials (real $normalmap + flowmap + depth fog);
+  # Tier 2 (without CS:GO Legacy VPK) falls through to the healthy `water` semantic bucket below.
+
+# Semantic fallback buckets used when a legacy Source 1/HL2 material is absent from CS2 VPK.
+# First candidate verified present in the local CS2 VPK index wins.
+semantic_fallbacks:
+  - id: decal_blood
+    keywords: ["bloodstain", "blood_"]
+    candidates:
+      - materials/decals/bloodstain_001.vmat
+      - materials/decals/bloodstain_003.vmat
+  - id: decal_arrow
+    keywords: ["decals/arrow", "arrowup", "arrow_right", "arrow_left"]
+    candidates:
+      - materials/decals/arrowrt.vmat
+      - materials/decals/bombsite_left_arrow.vmat
+  - id: decal_paper_sign
+    keywords: ["decals/bills", "pinup_decal", "decalsign", "signdanger", "dumping_decal", "foreman_decal", "crate_decal", "offrestrooms", "tiddecclosed"]
+    candidates:
+      - materials/decals/decalpapers01.vmat
+      - materials/de_mirage/decals/poster_a_decal.vmat
+  - id: decal_generic
+    keywords: ["materials/decals/", "_decal", "footprints"]
+    candidates:
+      - materials/de_train/hr_train_s2/decals/hrts2_decal_wall_stains_01.vmat
+      - materials/decals/decalpapers01.vmat
+  - id: water
+    keywords: ["water", "slime", "sewer_water", "river", "ocean"]
+    candidates:
+      - materials/liquids/overpasswater.vmat
+      - materials/de_nuke/hr_nuke/hr_river_water_001.vmat
+      - materials/liquids/nuke_water.vmat
+      - materials/de_aztec/hr_aztec/hr_aztec_water_shallow.vmat
+  - id: glass
+    keywords: ["glass", "window", "windshield"]
+    candidates:
+      - materials/ar_baggage/baggage_glass_clear_01.vmat
+      - materials/ar_baggage/baggage_glass_frosted_01.vmat
+      - materials/buildings/glass01_small.vmat
+  - id: concrete_floor
+    keywords: ["concretefloor", "concrete_floor", "asphalt", "road", "pavement", "rubble"]
+    candidates:
+      - materials/ar_baggage/baggage_concrete_floor_01.vmat
+      - materials/concrete/concretefloor011a.vmat
+      - materials/ar_baggage/baggage_concrete_floor_02.vmat
+  - id: concrete_wall
+    keywords: ["concrete", "cement", "ceiling", "plaster", "stucco", "stone", "rock"]
+    candidates:
+      - materials/concrete/concreteceiling001a.vmat
+      - materials/concrete/drainage_concreteceiling_01.vmat
+      - materials/ar_baggage/baggage_concrete_floor_01.vmat
+  - id: brick
+    keywords: ["brick", "masonry", "cobble"]
+    candidates:
+      - materials/anubis/mudbrick02.vmat
+      - materials/ar_baggage/baggage_concrete_floor_01.vmat
+  - id: metal
+    keywords: ["metal", "steel", "iron", "truss", "vent", "pipe", "grate", "door", "roof", "ibeam", "duct"]
+    candidates:
+      - materials/ar_baggage/trim/painted_metal_trim_1.vmat
+      - materials/de_nuke/nuke_metaltrims_01.vmat
+      - materials/cs_havana/metalfence007a.vmat
+      - materials/ar_baggage/trim/metal_trim_clean_1.vmat
+  - id: wood
+    keywords: ["wood", "plank", "crate", "timber", "plywood", "lumber"]
+    candidates:
+      - materials/anubis/anubis_wood_planks01.vmat
+      - materials/cs_italy/pwood1.vmat
+      - materials/de_cbble/woodceiling01.vmat
+  - id: foliage_ground
+    keywords: ["grass", "dirt", "mud", "sand", "snow", "gravel", "ground", "nature"]
+    candidates:
+      - materials/anubis/mudbrick02_blend.vmat
+      - materials/ar_baggage/baggage_concrete_floor_02_blend.vmat
+  - id: generic_fallback
+    keywords: []
+    candidates:
+      - materials/ar_baggage/baggage_concrete_floor_01.vmat
+      - materials/dev/rtx/hitgroup_default_opaque.vmat

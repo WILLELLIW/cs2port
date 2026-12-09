@@ -1,0 +1,25 @@
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+build/
+dist/
+*.egg-info/
+output/
+work/
+# Large binary map samples, compiled Source 2 outputs, crash dumps, and ONNX weights
+*.bsp
+*.vpk
+*.vtf
+*.mdl
+*.vmat_c
+*.vmdl_c
+*.vtex_c
+*.vmap_c
+*.vsnd_c
+*.mdmp
+*.onnx
+!tests/fixtures/**/*

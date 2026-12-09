@@ -1,0 +1,46 @@
+# Verified Source 1 / CS:GO -> CS2 native .vpcf particle mapping rules.
+# Every target path below was verified against local CS2 game/csgo/pak01_dir.vpk (.vpcf_c).
+
+default_fallback: "particles/ambient_fx/ambient_sparks_glow.vpcf"
+
+exact_overrides:
+  explosion_huge_g: "particles/explosions_fx/explosion_basic.vpcf"
+  explosion_huge: "particles/explosions_fx/explosion_basic.vpcf"
+  explosion_c4_500: "particles/entity/env_explosion/explosion_hegrenade_a.vpcf"
+  explosion_hegrenade_brief: "particles/entity/env_explosion/explosion_hegrenade_a.vpcf"
+  water_splash_leakypipe_silo: "particles/environment/water_drip_splash_01.vpcf"
+  water_splash_01: "particles/explosions_fx/explosion_child_water_splash01a.vpcf"
+  fx_sparks: "particles/ambient_fx/ambient_sparks.vpcf"
+  fx_metalspark: "particles/ambient_fx/env_sparks_a.vpcf"
+  fx_electricspark: "particles/generic_fx/fx_electric_arc_spark.vpcf"
+  "particles/generic_fx/fx_sparks.vpcf": "particles/ambient_fx/ambient_sparks.vpcf"
+  "particles/generic_fx/fx_metalspark.vpcf": "particles/ambient_fx/env_sparks_a.vpcf"
+  "particles/generic_fx/fx_electricspark.vpcf": "particles/generic_fx/fx_electric_arc_spark.vpcf"
+  fire_large_01: "particles/burning_fx/barrel_burning_engine_fire.vpcf"
+  fire_medium_01: "particles/burning_fx/barrel_burning_engine_fire.vpcf"
+  smoke_exhaust_01: "particles/ambient_fx/ambient_smokestack.vpcf"
+  steam_jet_50: "particles/maps/cs_office/office_leak_steam.vpcf"
+
+keyword_rules:
+  - keywords: ["explos", "deton", "blast", "nuke", "bomb", "grenade"]
+    target: "particles/explosions_fx/explosion_basic.vpcf"
+  - keywords: ["electr", "shock", "tesla", "lightning", "arc", "zap"]
+    target: "particles/generic_fx/fx_electric_arc_spark.vpcf"
+  - keywords: ["spark"]
+    target: "particles/ambient_fx/ambient_sparks.vpcf"
+  - keywords: ["splash", "leakypipe", "waterfall"]
+    target: "particles/environment/water_drip_splash_01.vpcf"
+  - keywords: ["water", "drip", "rain", "fountain"]
+    target: "particles/ambient/ambient_water_stream.vpcf"
+  - keywords: ["steam", "mist", "vapor"]
+    target: "particles/maps/cs_office/office_leak_steam.vpcf"
+  - keywords: ["fire", "flame", "burn", "torch", "ember", "lava"]
+    target: "particles/burning_fx/barrel_burning_engine_fire.vpcf"
+  - keywords: ["smoke", "exhaust", "chimney", "smog"]
+    target: "particles/ambient_fx/ambient_smokestack.vpcf"
+  - keywords: ["blood", "gore"]
+    target: "particles/blood_impact/blood_impact_basic.vpcf"
+  - keywords: ["dust", "sand", "debris", "ash", "snow"]
+    target: "particles/ambient_fx/ambient_ground_dust.vpcf"
+  - keywords: ["laser", "beam"]
+    target: "particles/weapons/cs_weapon_fx/dronegun_laser_sight.vpcf"
