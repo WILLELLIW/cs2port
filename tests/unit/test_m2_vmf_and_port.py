@@ -1597,13 +1597,18 @@ entity
     assert "tools/toolsinvisible" in clean_txt.lower()
     assert "toolsplayerclip" not in clean_txt.lower()
 
-    # 2. KV2 patcher fixes existing playerclip func_button + gently scales embedded mesh
+    # 2. KV2 patcher fixes existing playerclip func_button + expands vertexData outward by +2u
     kv2 = (
         '"$prefix_element$"\n{\n\t"map_asset_references" "string_array" \n\t[\n\t]\n}\n'
         '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n'
         '\t\t"CMapEntity"\n\t\t{\n'
         '\t\t\t"children" "element_array"\n\t\t\t[\n'
         '\t\t\t\t"CMapMesh"\n\t\t\t\t{\n'
+        '\t\t\t\t\t"vertexData" "CDmePolygonMeshDataArray"\n\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t"data" "vector3_array"\n\t\t\t\t\t\t[\n'
+        '\t\t\t\t\t\t\t"8 24.5 7",\n'
+        '\t\t\t\t\t\t\t"-8 -24.5 -7"\n'
+        '\t\t\t\t\t\t]\n\t\t\t\t\t}\n'
         '\t\t\t\t\t"materials" "string_array" [ "materials/tools/toolsplayerclip.vmat" ]\n'
         '\t\t\t\t\t"scales" "vector3" "1 1 1"\n'
         '\t\t\t\t}\n\t\t\t]\n'
@@ -1617,7 +1622,8 @@ entity
     assert n_btn == 1
     assert '"materials/tools/toolsinvisible.vmat"' in patched_kv2
     assert "toolsplayerclip" not in patched_kv2
-    assert '"scales" "vector3" "1.16 1.16 1.16"' in patched_kv2
+    assert '"10 26.5 9"' in patched_kv2
+    assert '"-10 -26.5 -9"' in patched_kv2
 
     # 3. Self-illum mask: partial alpha extracts mask; opaque metal disables; opaque light stays on
     led_png = tmp_path / "desk_console1b.png"

@@ -2022,14 +2022,60 @@ def patch_dangling_filters_kv2(
     return patched, fixed
 
 
+def _expand_mesh_vertex_positions_kv2(entity_blk: str, pad: float = 2.0) -> str:
+    """Expand a CDmePolygonMesh's `vertexData` `vector3_array` outward by `pad` units per axis."""
+    vd_pos = entity_blk.find('"vertexData" "CDmePolygonMeshDataArray"')
+    if vd_pos == -1:
+        return entity_blk
+    m = re.search(
+        r'("data"\s+"vector3_array"\s*\r?\n\s*\[\r?\n)(.*?)(\r?\n\s*\])',
+        entity_blk[vd_pos:],
+        flags=re.DOTALL,
+    )
+    if not m:
+        return entity_blk
+    raw_vecs = re.findall(r'"([^"]+)"', m.group(2))
+    pts: list[tuple[float, float, float]] = []
+    for rv in raw_vecs:
+        parts = rv.split()
+        if len(parts) != 3:
+            return entity_blk
+        try:
+            pts.append((float(parts[0]), float(parts[1]), float(parts[2])))
+        except ValueError:
+            return entity_blk
+    if not pts:
+        return entity_blk
+    cx = sum(p[0] for p in pts) / len(pts)
+    cy = sum(p[1] for p in pts) / len(pts)
+    cz = sum(p[2] for p in pts) / len(pts)
+
+    def _pad_axis(v: float, c: float) -> float:
+        if v > c + 1e-4:
+            return v + pad
+        if v < c - 1e-4:
+            return v - pad
+        return v
+
+    new_body = m.group(2)
+    idx_iter = iter(
+        f"{_pad_axis(x, cx):g} {_pad_axis(y, cy):g} {_pad_axis(z, cz):g}" for x, y, z in pts
+    )
+    new_body = re.sub(r'"[^"]+"', lambda _: f'"{next(idx_iter)}"', new_body)
+    abs_start = vd_pos + m.start(2)
+    abs_end = vd_pos + m.end(2)
+    return entity_blk[:abs_start] + new_body + entity_blk[abs_end:]
+
+
 def patch_interactive_buttons_kv2(kv2_text: str) -> tuple[str, int]:
     """Fix Source 1 `func_button` / `momentary_rot_button` brushes that CS2 `+use` cannot hit.
 
     1. Source 1 buttons textured with `toolsplayerclip`/`toolsclip` compile to CS2
        `conditionallysolid` (`playerclip`) hulls that `+use` (`E`) raycasts pass straight through;
-       remap them to `materials/tools/toolsinvisible.vmat` (`default` solid invisible).
-    2. Gently expand those embedded invisible console button meshes (`scales = "1.16 1.16 1.16"`)
-       so CS2's strict `+use` raycast hits the button before the enclosing `prop_static` console.
+       remap them to `materials/tools/toolsinvisible.vmat` (`npcclip`+`passbullets` usable hull).
+    2. Expand those embedded invisible console button meshes outward by +2u per axis in
+       `vertexData` so CS2's strict `+use` raycast hits the button before enclosing `prop_static`
+       consoles (e.g. `desk_console3.mdl`).
     """
     if '"func_button"' not in kv2_text and '"momentary_rot_button"' not in kv2_text:
         return kv2_text, 0
@@ -2063,14 +2109,7 @@ def patch_interactive_buttons_kv2(kv2_text: str) -> tuple[str, int]:
             )
             if is_btn and clip_re.search(blk):
                 blk = clip_re.sub(f'"{invis_mat}"', blk)
-                # Slightly expand the embedded child CMapMesh so +use clears enclosing console props
-                blk = re.sub(
-                    r'("CMapMesh".*?"scales"\s+"vector3"\s+)"1 1 1"',
-                    r'\1"1.16 1.16 1.16"',
-                    blk,
-                    count=1,
-                    flags=re.DOTALL,
-                )
+                blk = _expand_mesh_vertex_positions_kv2(blk, pad=2.0)
                 fixed += 1
             out_lines.append(blk)
             i = j + 1
