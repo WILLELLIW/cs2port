@@ -1474,7 +1474,11 @@ entity
     assert '"damagefilter" "string" "!activator"' in kv2_fixed
 
     # point_servercommand `say ...` bridges to cs2port_ze_script + CustomHudLayout
+    # Pre-seed a stale .js to verify export_ze_bridge never keeps stale JS across TS5033 fallbacks!
     addon_dir = tmp_path / "addon_ze"
+    stale_js = addon_dir / "maps" / "scripts" / "cs2port_ze_bridge.js"
+    stale_js.parent.mkdir(parents=True, exist_ok=True)
+    stale_js.write_text("// STALE_OLD_JS\n", encoding="utf-8")
     bridge = export_ze_bridge(ir, addon_dir)
     assert bridge.enabled is True
     assert len(bridge.say_actions) == 1
@@ -1482,9 +1486,13 @@ entity
     assert bridge.hud_xml_rel is not None
     assert bridge.bridge_js_rel is not None
     ts_src = (addon_dir / bridge.bridge_ts_rel).read_text(encoding="utf-8")  # type: ignore[operator]
+    js_src = (addon_dir / bridge.bridge_js_rel).read_text(encoding="utf-8")
+    assert "STALE_OLD_JS" not in js_src
     assert '[PR#]${HUD_LAYOUT_NAME}' in ts_src
-    assert 'Entities.FindByClass("custom_hud_layout")' in ts_src
-    assert "The door will open in 40 seconds" in ts_src
+    assert '[PR#]${HUD_LAYOUT_NAME}' in js_src
+    assert 'Entities.FindByClass("custom_hud_layout")' in js_src
+    assert "Console.ServerCommand(say.rawParam)" in js_src
+    assert "The door will open in 40 seconds" in js_src
 
     gp_kv2 = (
         '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n\t]\n}\n'

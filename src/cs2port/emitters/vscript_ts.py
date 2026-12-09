@@ -361,6 +361,7 @@ def export_vscripts_to_cs_script(
                 # Revert to verified deterministic skeleton if plugin failed after max rounds
                 ts_path.write_text(ts_code, encoding="utf-8")
 
+        (out / js_rel).unlink(missing_ok=True)
         status, tsc_out = run_tsc_check(tsconfig_path, emit_js=True)
         unit.generated_ts_path = ts_rel
         if status == "passed":

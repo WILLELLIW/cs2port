@@ -62,9 +62,9 @@ _HUD_XML = """<root>
 \t\t<include src="file://{resources}/styles/custom_game/cs2port_hud.css" />
 \t</styles>
 
-\t<Panel class="Root" hittest="false">
-\t\t<Panel id="cs2port_banner" class="Hidden" hittest="false">
-\t\t\t<Label id="cs2port_label" class="BannerText" text="{s:msg}" hittest="false" />
+\t<Panel class="Root">
+\t\t<Panel id="cs2port_banner" class="Hidden">
+\t\t\t<Label id="cs2port_label" class="BannerText" text="{s:msg}" />
 \t\t</Panel>
 \t</Panel>
 </root>
@@ -97,7 +97,7 @@ _HUD_CSS = """.Root {
     horizontal-align: center;
     text-align: center;
     font-size: 26px;
-    font-weight: semi-bold;
+    font-weight: bold;
     color: #f8fafc;
     text-shadow: 0px 2px 4px #000000cc;
 }
@@ -216,7 +216,12 @@ def render_ze_bridge_ts(summary: ZeBridgeSummary) -> str:
         for act in summary.equip_actions
     ]
     say_payload = [
-        {"inputKey": act.input_key, "message": act.message, "holdtime": act.holdtime}
+        {
+            "inputKey": act.input_key,
+            "rawParam": act.raw_param,
+            "message": act.message,
+            "holdtime": act.holdtime,
+        }
         for act in summary.say_actions
     ]
 
@@ -249,6 +254,7 @@ interface SetTextItem {{
 
 interface SayActionItem {{
     inputKey: string;
+    rawParam: string;
     message: string;
     holdtime: number;
 }}
@@ -361,6 +367,7 @@ for (const eq of EQUIP_ACTIONS) {{
 
 for (const say of SAY_ACTIONS) {{
     Instance.OnScriptInput(say.inputKey, () => {{
+        Console.ServerCommand(say.rawParam);
         showBanner({{
             message: say.message,
             holdtime: say.holdtime,
@@ -560,15 +567,18 @@ def export_ze_bridge(
         encoding="utf-8",
     )
 
-    # 3. Compile & strictly type-check with tsc against official point_script.d.ts
+    # 3. Compile & strictly type-check with tsc against official point_script.d.ts.
+    # Remove any pre-existing .js first so a TS5033 --noEmit fallback never leaves a stale .js behind.
+    js_path = out / js_rel
+    js_path.unlink(missing_ok=True)
     status, tsc_out = run_tsc_check(tsconfig_path, emit_js=True)
     summary.tsc_status = status
     summary.tsc_output = tsc_out[:1200]
-    if status == "passed" and (out / js_rel).exists():
+    if status == "passed" and js_path.exists():
         summary.bridge_js_rel = js_rel
     else:
-        # Offline fallback if tsc isn't installed locally
-        (out / js_rel).write_text(_strip_ts_types_fallback(ts_source), encoding="utf-8")
+        # Offline / TS5033 fallback: emit deterministic ES2022 JS from our strictly typed template
+        js_path.write_text(_strip_ts_types_fallback(ts_source), encoding="utf-8")
         summary.bridge_js_rel = js_rel
 
     (out / "ze_bridge_manifest.json").write_text(summary.model_dump_json(indent=2), encoding="utf-8")
