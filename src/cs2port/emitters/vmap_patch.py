@@ -18,12 +18,17 @@ from pathlib import Path
 from typing import Any, Literal
 
 import yaml
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from srctools import Keyvalues
 from srctools.vmf import VMF
 
 from cs2port.emitters.models import discover_vmdl_default_idle_anims
 from cs2port.emitters.sounds import strip_soundchars
+from cs2port.emitters.weather import (
+    emit_weather_particles,
+    precipitation_kind,
+    weather_vpcf_rel,
+)
 from cs2port.emitters.ze_bridge import ZeBridgeSummary
 from cs2port.env.vpk_index import Cs2AssetIndex
 from cs2port.ir.models import MapProjectIR
@@ -128,6 +133,8 @@ class VmapPatchSummary(BaseModel):
     fixed_beam_entities: int = 0
     remapped_particles: int = 0
     injected_weather_particles: int = 0
+    generated_weather_vpcfs: list[str] = Field(default_factory=list)
+    rain_map_params_injected: bool = False
     fixed_surf_entities: int = 0
     converted_soundevents: int = 0
     rewritten_sound_io: int = 0
@@ -2446,7 +2453,7 @@ def _build_weather_particle_kv2(
         '\t\t\t\t\t"clientSideEntity" "string" "0"\n'
         '\t\t\t\t\t"useLocalOffset" "string" "0"\n'
         '\t\t\t\t\t"no_save" "string" "0"\n'
-        '\t\t\t\t\t"snapshot_mesh" "string" "-1"\n'
+        '\t\t\t\t\t"snapshot_mesh" "string" "0"\n'
         '\t\t\t\t\t"data_cp" "string" "-1"\n'
         '\t\t\t\t\t"tint_cp" "string" "-1"\n'
         '\t\t\t\t\t"tint_cp_color" "string" "255 255 255"\n'
@@ -2463,6 +2470,105 @@ def _build_weather_particle_kv2(
     )
 
 
+def _build_rain_map_parameters_kv2(
+    *,
+    node_id: int,
+    rain_strength: float = 1.0,
+) -> str:
+    """Build a CS2 `info_map_parameters` CMapEntity enabling native rain traces & wetness."""
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    strength_s = f"{max(0.1, min(2.0, float(rain_strength))):g}"
+    return (
+        '\t\t\t"CMapEntity"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableTargetKeys" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableNames" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"relayPlugData" "DmePlugList"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"names" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"dataTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"plugTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"descriptions" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"connectionsData" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"entity_properties" "EditGameClassProps"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"classname" "string" "info_map_parameters"\n'
+        '\t\t\t\t\t"buying" "string" "0"\n'
+        '\t\t\t\t\t"bombradius" "string" "500"\n'
+        '\t\t\t\t\t"gpucullskybox" "string" "0"\n'
+        '\t\t\t\t\t"botmaxvisiondistance" "string" "-1"\n'
+        '\t\t\t\t\t"raintracetoskyenabled" "string" "1"\n'
+        f'\t\t\t\t\t"envrainstrength" "string" "{strength_s}"\n'
+        '\t\t\t\t\t"envpuddleripplestrength" "string" "1"\n'
+        '\t\t\t\t\t"envpuddlerippledirection" "string" "0"\n'
+        '\t\t\t\t\t"envwetnesscoverage" "string" "1"\n'
+        '\t\t\t\t\t"envwetnessdryingamount" "string" "0"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"hitNormal" "vector3" "0 0 1"\n'
+        '\t\t\t\t"isProceduralEntity" "bool" "0"\n'
+        '\t\t\t\t"origin" "vector3" "0 0 0"\n'
+        '\t\t\t\t"angles" "qangle" "0 0 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        "\t\t\t}"
+    )
+
+
+def inject_rain_map_parameters_kv2(
+    kv2_text: str,
+    *,
+    rain_strength: float = 1.0,
+) -> tuple[str, bool]:
+    """Enable CS2's native `info_map_parameters` sky rain traces & wetness on rainy maps."""
+    strength_s = f"{max(0.1, min(2.0, float(rain_strength))):g}"
+    if '"classname" "string" "info_map_parameters"' in kv2_text:
+        if '"raintracetoskyenabled" "string" "1"' in kv2_text:
+            return kv2_text, False
+        patched = re.sub(
+            r'("classname"\s+"string"\s+"info_map_parameters"\s*\r?\n)',
+            (
+                r"\1"
+                '\t\t\t\t\t"raintracetoskyenabled" "string" "1"\n'
+                f'\t\t\t\t\t"envrainstrength" "string" "{strength_s}"\n'
+                '\t\t\t\t\t"envpuddleripplestrength" "string" "1"\n'
+                '\t\t\t\t\t"envwetnesscoverage" "string" "1"\n'
+            ),
+            kv2_text,
+            count=1,
+        )
+        return patched, patched != kv2_text
+
+    world_pos = kv2_text.find('"world" "CMapWorld"')
+    if world_pos == -1:
+        return kv2_text, False
+    cm = re.search(r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)', kv2_text[world_pos:])
+    if not cm:
+        return kv2_text, False
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', kv2_text)]
+    next_id = (max(existing_ids) + 1) if existing_ids else 14000
+    block = _build_rain_map_parameters_kv2(node_id=next_id, rain_strength=rain_strength)
+    ins = world_pos + cm.end()
+    is_empty = kv2_text[ins:].lstrip().startswith("]")
+    return kv2_text[:ins] + block + ("\n" if is_empty else ",\n") + kv2_text[ins:], True
+
+
 def inject_precipitation_particles_kv2(
     kv2_text: str,
     precipitations: list[dict[str, Any]],
@@ -2470,23 +2576,21 @@ def inject_precipitation_particles_kv2(
     ir: MapProjectIR | None = None,
     cs2_index: Cs2AssetIndex | None = None,
     enhance_rain_volume: bool = True,
-    max_sheet_emitters: int = 48,
+    max_sheet_emitters: int = 40,
     max_volume_emitters: int = 12,
 ) -> tuple[str, int]:
-    """Convert Source 1 `func_precipitation` brush volumes into native CS2 `particles/rain_fx/` emitters.
+    """Convert Source 1 `func_precipitation` brush volumes into addon-compiled CS2 weather emitters.
 
-    CS2's `csgo.fgd` explicitly `@exclude`s `func_precipitation`, and Valve's `de_train` /
-    `de_ancient_night` instead place CP0-only `info_particle_system` weather emitters:
-      - `particles/rain_fx/rain_sheet.vpcf`: 512u wide curtain falling -800 u/s for 0.5s (400u drop,
-        600u draw distance, auto roof/ground collision via `C_INIT_LifespanFromVelocity` + mist).
-      - `particles/rain_fx/rain_volume.vpcf`: Valve `de_train` outdoor rain streaks (no 600u cull).
-      - `particles/rain_fx/snow_drift.vpcf` / `particles/rain_fx/ash.vpcf`: snow / ash fallbacks.
+    Valve's shipped `particles/rain_fx/rain_sheet.vpcf` has conflicting draw-distance / visibility
+    fade rules (`MaxDrawDistance=600` vs `DistanceInputMax=800`) that make it 100% invisible, and
+    `rain_volume.vpcf` only spans a 70u sphere. Instead we tile addon-compiled `vpcf66` 3D column
+    emitters (`particles/cs2port_weather/cs2port_{rain,snow,ash}.vpcf`, 1024x1024u spawn box,
+    `C_INIT_LifespanFromVelocity` roof/floor collision, 3200u draw distance, self-illum trails)
+    near the upper sky plane of each Source 1 `func_precipitation` volume.
     """
+    _ = (ir, cs2_index, enhance_rain_volume, max_volume_emitters)
     if not precipitations or "cs2port_weather_" in kv2_text:
         return kv2_text, 0
-
-    def _has_vpcf(rel: str) -> bool:
-        return cs2_index is None or cs2_index.has_particle(rel)
 
     placements: list[tuple[str, tuple[float, float, float], float]] = []
 
@@ -2512,31 +2616,21 @@ def inject_precipitation_particles_kv2(
         dy = max(64.0, bmax[1] - bmin[1])
         dz = max(64.0, bmax[2] - bmin[2])
 
-        if ptype in {1, 3, 7}:
-            primary_fx = "particles/rain_fx/snow_drift.vpcf"
-            is_rain = False
-        elif ptype in {2, 5}:
-            primary_fx = "particles/rain_fx/ash.vpcf"
-            is_rain = False
-        else:
-            primary_fx = "particles/rain_fx/rain_sheet.vpcf"
-            is_rain = True
+        kind = precipitation_kind(ptype)
+        primary_fx = weather_vpcf_rel(kind)
 
-        if not _has_vpcf(primary_fx):
-            continue
-
-        # Allocate emitter budget proportionally to volume area
+        # Allocate emitter budget proportionally to volume area (each column spans 1024x1024u)
         vol_budget = max(1, int(round(max_sheet_emitters * ((dx * dy) / total_area))))
-        # Place rain_sheet 320u above the brush floor so its 400u fall passes cleanly through player
-        # eye height while staying inside its 600u draw distance; add an upper layer on tall bridges.
-        z_layers = [min(bmax[2] - 32.0, bmin[2] + 320.0)]
-        if is_rain and dz > 560.0 and vol_budget >= 8:
-            upper_z = min(bmax[2] - 24.0, bmin[2] + 580.0)
-            if upper_z - z_layers[0] >= 180.0:
+        # Place near top of precipitation volume (capped 920u above floor) so drops spawn above
+        # roofs/bridges in open sky and stop cleanly on roofs/ground via LifespanFromVelocity.
+        z_layers = [min(bmax[2] - 24.0, bmin[2] + 920.0)]
+        if dz > 1050.0 and vol_budget >= 8:
+            upper_z = min(bmax[2] - 24.0, z_layers[0] + 900.0)
+            if upper_z - z_layers[0] >= 300.0:
                 z_layers.append(upper_z)
 
         per_layer_budget = max(1, vol_budget // len(z_layers))
-        step = max(480.0, math.sqrt((dx * dy) / per_layer_budget))
+        step = max(920.0, math.sqrt((dx * dy) / per_layer_budget))
         nx = max(1, int(round(dx / step)))
         ny = max(1, int(round(dy / step)))
         while nx * ny > per_layer_budget and (nx > 1 or ny > 1):
@@ -2545,67 +2639,12 @@ def inject_precipitation_particles_kv2(
             elif ny > 1:
                 ny -= 1
 
-        for l_idx, z_val in enumerate(z_layers):
+        for z_val in z_layers:
             for ix in range(nx):
                 x_val = bmin[0] + (ix + 0.5) * (dx / nx)
                 for iy in range(ny):
                     y_val = bmin[1] + (iy + 0.5) * (dy / ny)
-                    # Alternate 0 / 90 deg yaw so 512u rain sheets form a 3D cross-grid
-                    yaw = 90.0 if ((ix + iy + l_idx) % 2 == 1) else 0.0
-                    # Offset by -256u along the sheet's local +X axis so the 512u curtain centers on cell
-                    if is_rain:
-                        if yaw == 0.0:
-                            cx = max(bmin[0] + 32.0, x_val - 256.0)
-                            cy = y_val
-                        else:
-                            cx = x_val
-                            cy = max(bmin[1] + 32.0, y_val - 256.0)
-                    else:
-                        cx, cy = x_val, y_val
-                    placements.append((primary_fx, (cx, cy, z_val), yaw))
-
-        # Optional Valve de_train distant rain_volume emitters over outdoor playable landmarks
-        vol_fx = "particles/rain_fx/rain_volume.vpcf"
-        if is_rain and enhance_rain_volume and _has_vpcf(vol_fx) and dx * dy >= 512.0 * 512.0:
-            vol_pts: list[tuple[float, float, float]] = []
-            if ir is not None:
-                for node in ir.entities.nodes:
-                    if node.origin is None:
-                        continue
-                    ox, oy, oz = node.origin
-                    if (
-                        bmin[0] + 64.0 <= ox <= bmax[0] - 64.0
-                        and bmin[1] + 64.0 <= oy <= bmax[1] - 64.0
-                        and bmin[2] - 64.0 <= oz <= bmax[2] + 64.0
-                    ):
-                        vol_pts.append((ox, oy, min(bmax[2] - 48.0, oz + 180.0)))
-            selected_vol_pts: list[tuple[float, float, float]] = []
-            for pt in vol_pts:
-                if all(
-                    (pt[0] - q[0]) ** 2 + (pt[1] - q[1]) ** 2 >= 768.0 * 768.0
-                    for q in selected_vol_pts
-                ):
-                    selected_vol_pts.append(pt)
-                if len(selected_vol_pts) >= max_volume_emitters:
-                    break
-            if not selected_vol_pts:
-                # Fallback uniform sample across the outdoor precipitation box
-                vnx = max(1, min(4, int(round(dx / 1536.0))))
-                vny = max(1, min(3, int(round(dy / 1536.0))))
-                vz = min(bmax[2] - 48.0, bmin[2] + 220.0)
-                for ix in range(vnx):
-                    for iy in range(vny):
-                        if len(selected_vol_pts) >= max_volume_emitters:
-                            break
-                        selected_vol_pts.append(
-                            (
-                                bmin[0] + (ix + 0.5) * (dx / vnx),
-                                bmin[1] + (iy + 0.5) * (dy / vny),
-                                vz,
-                            )
-                        )
-            for pt in selected_vol_pts:
-                placements.append((vol_fx, pt, 0.0))
+                    placements.append((primary_fx, (x_val, y_val, z_val), 0.0))
 
     if not placements:
         return kv2_text, 0
@@ -2792,6 +2831,9 @@ def patch_imported_vmap_lighting_and_probes(
     sound_map = sound_message_to_event or {}
     is_surf_map = ir.meta.map_archetype == "surf_kz"
     precipitations = extract_vmf_precipitations(raw_vmf) if raw_vmf is not None else []
+    if precipitations:
+        written_weather = emit_weather_particles(addon_content_root, precipitations)
+        summary.generated_weather_vpcfs = [str(p) for p in written_weather]
 
     prefab_dir = addon_content_root / "maps" / "prefabs" / map_name
     lighting_vmap = prefab_dir / f"{map_name}_lighting_prefab.vmap"
@@ -2943,18 +2985,30 @@ def patch_imported_vmap_lighting_and_probes(
         summary.injected_global_probe = count > 0
         summary.injected_probe_count = count
 
-    if skybox_3d_vmap_rel:
+    need_rain_map_params = profile.has_rain or profile.mode == "dark_rain"
+    if skybox_3d_vmap_rel or need_rain_map_params:
         main_vmap = addon_content_root / "maps" / f"{map_name}.vmap"
         if main_vmap.exists():
             tmp_kv2 = main_vmap.with_suffix(".kv2.vmap")
             _convert_vmap_to_kv2(dmxconvert_exe, main_vmap, tmp_kv2)
-            patched_main, sky_injected = inject_skybox_reference_kv2(
-                tmp_kv2.read_text(encoding="utf-8", errors="ignore"),
-                target_vmap_rel=skybox_3d_vmap_rel,
-            )
-            if sky_injected:
+            patched_main = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
+            main_changed = False
+            if skybox_3d_vmap_rel:
+                patched_main, sky_injected = inject_skybox_reference_kv2(
+                    patched_main,
+                    target_vmap_rel=skybox_3d_vmap_rel,
+                )
+                summary.skybox_3d_injected = sky_injected
+                main_changed = main_changed or sky_injected
+            if need_rain_map_params:
+                patched_main, rain_params_injected = inject_rain_map_parameters_kv2(
+                    patched_main,
+                    rain_strength=1.0,
+                )
+                summary.rain_map_params_injected = rain_params_injected
+                main_changed = main_changed or rain_params_injected
+            if main_changed:
                 main_vmap.write_text(patched_main, encoding="utf-8")
             tmp_kv2.unlink(missing_ok=True)
-            summary.skybox_3d_injected = sky_injected
 
     return summary

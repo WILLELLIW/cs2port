@@ -776,6 +776,20 @@ def port(
             exclude_bbox=sky3d.skybox_bbox if sky3d.found else None,
             skybox_3d_vmap_rel=sky3d.skybox_vmap_rel,
         )
+        if (
+            patch_summary.generated_weather_vpcfs
+            and env_report.cs2_resourcecompiler
+            and (compile_assets or compile_map)
+        ):
+            res_wx = compile_resources(
+                Path(env_report.cs2_resourcecompiler),
+                [Path(p) for p in patch_summary.generated_weather_vpcfs],
+                work_dir=out_root / "_compile_logs" / "weather",
+            )
+            console.print(
+                f"  天气粒子 .vpcf 编译 (exit={res_wx.returncode})："
+                f"成功 {res_wx.compiled_count}，失败 {res_wx.failed_count}"
+            )
         sky3d_note = (
             f"、原生 3D 天空盒（`{sky3d.skybox_vmap_rel}`）"
             if patch_summary.skybox_3d_injected and sky3d.skybox_vmap_rel

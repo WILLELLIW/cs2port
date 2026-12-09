@@ -1340,10 +1340,26 @@ def test_dark_rain_atmosphere_fog_precipitation_and_skybox_shell(tmp_path: Path)
     assert '"maxexposure" "string" "0.95"' in patched
     assert '"angles" "qangle" "26 155 0"' in patched
 
-    # 4. Verify func_precipitation -> native rain_sheet.vpcf + rain_volume.vpcf particle emitters
+    # 4. Verify func_precipitation -> addon-compiled cs2port_rain.vpcf + native info_map_parameters
+    from cs2port.emitters.vmap_patch import inject_rain_map_parameters_kv2
+    from cs2port.emitters.weather import RAIN_VPCF_REL, emit_weather_particles
+
     precips = extract_vmf_precipitations(raw_vmf)
     assert len(precips) == 1
     assert precips[0]["preciptype"] == 4
+
+    addon_out = tmp_path / "addon_weather"
+    written_vpcfs = emit_weather_particles(addon_out, precips)
+    assert len(written_vpcfs) == 1
+    assert written_vpcfs[0] == addon_out / RAIN_VPCF_REL
+    rain_kv3 = written_vpcfs[0].read_text(encoding="utf-8")
+    assert "format:vpcf66:version{326b1595-45e8-4004-aa5a-3e08655ff51f}" in rain_kv3
+    assert '"C_OP_RenderTrails"' in rain_kv3
+    assert '"C_INIT_CreateWithinBox"' in rain_kv3
+    assert '"C_INIT_LifespanFromVelocity"' in rain_kv3
+    assert 'resource:"materials/particle/rain_streak.vtex"' in rain_kv3
+    assert "m_flSelfIllumAmount" in rain_kv3
+    assert "VisibilityInputs" not in rain_kv3
 
     sample_env = (
         '"$prefix_element$"\n{\n\t"map_asset_references" "string_array" \n\t[\n\t]\n}\n'
@@ -1356,14 +1372,22 @@ def test_dark_rain_atmosphere_fog_precipitation_and_skybox_shell(tmp_path: Path)
         cs2_index=idx,
         enhance_rain_volume=True,
     )
-    assert n_weather >= 5
-    assert '"particles/rain_fx/rain_sheet.vpcf"' in patched_env
-    assert '"particles/rain_fx/rain_volume.vpcf"' in patched_env
+    assert n_weather >= 3
+    assert f'"{RAIN_VPCF_REL}"' in patched_env
+    assert '"particles/rain_fx/rain_sheet.vpcf"' not in patched_env
     assert '"start_active" "string" "1"' in patched_env
+    assert '"snapshot_mesh" "string" "0"' in patched_env
     assert "cs2port_weather_0" in patched_env
     # Idempotency check
     _, n_again = inject_precipitation_particles_kv2(patched_env, precips, ir=ir, cs2_index=idx)
     assert n_again == 0
+
+    patched_main, mp_ok = inject_rain_map_parameters_kv2(sample_env, rain_strength=1.0)
+    assert mp_ok is True
+    assert '"classname" "string" "info_map_parameters"' in patched_main
+    assert '"raintracetoskyenabled" "string" "1"' in patched_main
+    _, mp_again = inject_rain_map_parameters_kv2(patched_main, rain_strength=1.0)
+    assert mp_again is False
 
 
 

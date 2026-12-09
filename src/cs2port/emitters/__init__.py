@@ -35,16 +35,27 @@ from cs2port.emitters.vmap_patch import (
     select_cs2_sky_material,
 )
 from cs2port.emitters.vscript_ts import VScriptExportSummary, export_vscripts_to_cs_script
+from cs2port.emitters.weather import (
+    ASH_VPCF_REL,
+    RAIN_VPCF_REL,
+    SNOW_VPCF_REL,
+    emit_weather_particles,
+    precipitation_kind,
+    weather_vpcf_rel,
+)
 from cs2port.emitters.ze_bridge import ZeBridgeSummary, export_ze_bridge
 
 __all__ = [
+    "ASH_VPCF_REL",
     "AtmosphereMode",
     "AtmosphereProfile",
     "CompileResult",
     "MapImportResult",
     "MaterialExportSummary",
     "ModelImportSummary",
+    "RAIN_VPCF_REL",
     "S1VpkExtractSummary",
+    "SNOW_VPCF_REL",
     "Skybox3DSummary",
     "SoundEventSpec",
     "SoundExportSummary",
@@ -54,6 +65,7 @@ __all__ = [
     "ZeBridgeSummary",
     "compile_resources",
     "compile_vmap",
+    "emit_weather_particles",
     "export_map_assets_and_materials",
     "export_sounds_and_soundevents",
     "export_vscripts_to_cs_script",
@@ -65,8 +77,10 @@ __all__ = [
     "patch_imported_vmap_lighting_and_probes",
     "patch_skybox3d_vmap_kv2",
     "patch_vmdl_missing_materials",
+    "precipitation_kind",
     "resolve_atmosphere_profile",
     "select_cs2_sky_material",
+    "weather_vpcf_rel",
     "write_addon_info",
     "write_tour_config",
 ]
