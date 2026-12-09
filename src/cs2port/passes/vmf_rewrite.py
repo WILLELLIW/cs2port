@@ -204,9 +204,27 @@ def rewrite_vmf_for_cs2(
             summary.entities_converted += 1
 
         # Remap brush entity face materials
+        is_interactive_brush = cls in {
+            "func_button",
+            "func_rot_button",
+            "momentary_rot_button",
+            "func_breakable",
+        }
         for solid in ent.solids:
             for side in solid.sides:
                 cur = normalize_asset_path(side.mat)
+                cur_bare = cur[len("materials/") :] if cur.startswith("materials/") else cur
+                # CS2 compiles `toolsplayerclip` as `conditionallysolid/playerclip`, which +use
+                # raycasts ignore completely; upgrade interactive buttons/breakables to toolsinvisible.
+                if is_interactive_brush and cur_bare in {
+                    "tools/toolsplayerclip",
+                    "tools/toolsclip",
+                    "tools/toolsnpcclip",
+                    "tools/toolsblockbullets",
+                }:
+                    side.mat = "tools/toolsinvisible"
+                    summary.brush_sides_remapped += 1
+                    continue
                 if cur in mat_remap:
                     side.mat = mat_remap[cur]
                     summary.brush_sides_remapped += 1

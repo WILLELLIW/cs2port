@@ -1548,6 +1548,111 @@ def test_strip_missing_door_damage_stage_models(tmp_path: Path) -> None:
     assert "DoorMainMetalSmall01_DM07" not in out
 
 
+def test_playerclip_button_and_selfillum_alpha_mask_fixes(tmp_path: Path) -> None:
+    """Verify playerclip buttons upgrade to toolsinvisible and self-illum extracts alpha masks."""
+    from PIL import Image
+
+    from cs2port.emitters.materials import ensure_self_illum_mask, render_vmat_text
+    from cs2port.emitters.vmap_patch import patch_interactive_buttons_kv2
+    from cs2port.ir.models import MaterialIR
+
+    # 1. VMF rewriter upgrades toolsplayerclip func_button -> toolsinvisible
+    raw_vmf = tmp_path / "btn_clip.vmf"
+    raw_vmf.write_text(
+        """versioninfo
+{
+    "editorversion" "400"
+}
+world
+{
+    "id" "1"
+    "classname" "worldspawn"
+    "skyname" "italy"
+}
+entity
+{
+    "id" "10"
+    "classname" "func_button"
+    "spawnflags" "1024"
+    solid
+    {
+        "id" "11"
+        side
+        {
+            "id" "12"
+            "plane" "(0 0 0) (0 16 0) (16 16 0)"
+            "material" "TOOLS/TOOLSPLAYERCLIP"
+            "uaxis" "[1 0 0 0] 0.25"
+            "vaxis" "[0 -1 0 0] 0.25"
+        }
+    }
+}
+""",
+        encoding="utf-8",
+    )
+    ir = ingest_source1_map(raw_vmf)
+    clean_vmf = tmp_path / "btn_clip_clean.vmf"
+    rewrite_vmf_for_cs2(raw_vmf, clean_vmf, ir)
+    clean_txt = clean_vmf.read_text(encoding="utf-8")
+    assert "tools/toolsinvisible" in clean_txt.lower()
+    assert "toolsplayerclip" not in clean_txt.lower()
+
+    # 2. KV2 patcher fixes existing playerclip func_button + gently scales embedded mesh
+    kv2 = (
+        '"$prefix_element$"\n{\n\t"map_asset_references" "string_array" \n\t[\n\t]\n}\n'
+        '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n'
+        '\t\t"CMapEntity"\n\t\t{\n'
+        '\t\t\t"children" "element_array"\n\t\t\t[\n'
+        '\t\t\t\t"CMapMesh"\n\t\t\t\t{\n'
+        '\t\t\t\t\t"materials" "string_array" [ "materials/tools/toolsplayerclip.vmat" ]\n'
+        '\t\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t}\n\t\t\t]\n'
+        '\t\t\t"entity_properties" "EditGameClassProps"\n\t\t\t{\n'
+        '\t\t\t\t"classname" "string" "func_button"\n'
+        '\t\t\t}\n'
+        '\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t}\n\t]\n}\n'
+    )
+    patched_kv2, n_btn = patch_interactive_buttons_kv2(kv2)
+    assert n_btn == 1
+    assert '"materials/tools/toolsinvisible.vmat"' in patched_kv2
+    assert "toolsplayerclip" not in patched_kv2
+    assert '"scales" "vector3" "1.16 1.16 1.16"' in patched_kv2
+
+    # 3. Self-illum mask: partial alpha extracts mask; opaque metal disables; opaque light stays on
+    led_png = tmp_path / "desk_console1b.png"
+    im_led = Image.new("RGBA", (8, 8), (180, 180, 160, 0))
+    im_led.putpixel((2, 2), (255, 60, 60, 255))
+    im_led.save(led_png)
+    mask_p, allow_led = ensure_self_illum_mask(
+        led_png, mat_path="materials/models/props/de_prodigy/desk_console1b.vmt"
+    )
+    assert allow_led is True and mask_p is not None and mask_p.name.endswith("_cs2port_selfillum.png")
+
+    opaque_console = tmp_path / "desk_console2.png"
+    Image.new("RGBA", (8, 8), (210, 210, 190, 255)).save(opaque_console)
+    mask_c2, allow_c2 = ensure_self_illum_mask(
+        opaque_console, mat_path="materials/models/props/de_prodigy/desk_console2.vmt"
+    )
+    assert allow_c2 is False and mask_c2 is None
+    mat_c2 = MaterialIR(path="materials/models/props/de_prodigy/desk_console2.vmt", self_illum=True)
+    vmat_c2 = render_vmat_text(
+        mat_c2,
+        color_tex="materials/models/props/de_prodigy/desk_console2.png",
+        normal_tex=None,
+        rough_tex=None,
+        self_illum_tex=None,
+        allow_self_illum=allow_c2,
+    )
+    assert "F_SELF_ILLUM" not in vmat_c2
+
+    opaque_light = tmp_path / "white.png"
+    Image.new("RGBA", (8, 8), (255, 255, 255, 255)).save(opaque_light)
+    mask_lt, allow_lt = ensure_self_illum_mask(opaque_light, mat_path="materials/lights/white.vmt")
+    assert allow_lt is True and mask_lt == opaque_light
+
+
+
 
 
 

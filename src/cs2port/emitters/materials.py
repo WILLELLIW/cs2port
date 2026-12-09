@@ -108,6 +108,63 @@ def synthesize_normal_and_roughness(
     return normal_img, rough_img
 
 
+_PURE_EMISSIVE_TOKENS = (
+    "lights/",
+    "light_",
+    "bulb",
+    "lamp",
+    "neon",
+    "glow",
+    "screen",
+    "monitor",
+    "ads/",
+    "sign",
+    "laser",
+    "florescent",
+    "fluorescent",
+)
+
+
+def ensure_self_illum_mask(
+    png_path: Path,
+    *,
+    mat_path: str = "",
+) -> tuple[Path | None, bool]:
+    """Resolve CS2 `TextureSelfIllumMask` for Source 1 `$selfillum 1` materials.
+
+    Source 1 stores `$selfillum` masks in the RGBA alpha channel of `$basetexture`, whereas CS2's
+    `csgo_complex.vfx` samples `TextureSelfIllumMask` from RGB/Red. Passing the RGB albedo directly
+    makes entire opaque panels (like `desk_console2`) glow fullbright.
+
+    Returns `(mask_png_path, enable_self_illum)`:
+      - Partial RGBA alpha (`0 < max`, `min < 250`): extract grayscale alpha to `*_cs2port_selfillum.png`.
+      - All-zero alpha: disable `F_SELF_ILLUM`.
+      - Fully opaque (`min >= 250` or no alpha band, e.g. DXT1): keep emissive only for pure light/
+        screen/ad materials; disable `F_SELF_ILLUM` on opaque metal/console panels.
+    """
+    if not png_path.exists():
+        return None, False
+    mask_path = png_path.with_name(f"{png_path.stem}_cs2port_selfillum.png")
+    try:
+        with Image.open(png_path) as im:
+            if "A" in im.getbands():
+                alpha = im.getchannel("A")
+                lo, hi = alpha.getextrema()
+                if isinstance(lo, (int, float)) and isinstance(hi, (int, float)):
+                    if hi <= 0:
+                        return None, False
+                    if lo < 250:
+                        if not mask_path.exists():
+                            alpha.save(mask_path, format="PNG")
+                        return mask_path, True
+            hint = f"{mat_path} {png_path.as_posix()}".lower()
+            if any(tok in hint for tok in _PURE_EMISSIVE_TOKENS):
+                return png_path, True
+            return None, False
+    except Exception:  # noqa: BLE001 - corrupt/unreadable image
+        return None, False
+
+
 def ensure_translucency_mask(png_path: Path) -> Path | None:
     """Extract an 8-bit grayscale alpha mask (`*_cs2port_trans.png`) from an RGBA PNG if translucent.
 
@@ -403,6 +460,8 @@ def render_vmat_text(
     normal_tex: str | None,
     rough_tex: str | None,
     trans_tex: str | None = None,
+    self_illum_tex: str | None = None,
+    allow_self_illum: bool | None = None,
     water_flow_tex: str | None = None,
     water_noise_tex: str | None = None,
     color_tex2: str | None = None,
@@ -505,11 +564,12 @@ def render_vmat_text(
     lines.append('\tshader "csgo_complex.vfx"')
 
     # Feature flags
+    emit_self_illum = mat.self_illum and (allow_self_illum is not False)
     if mat.alpha_test:
         lines.append('\tF_ALPHA_TEST "1"')
     elif mat.translucent:
         lines.append('\tF_TRANSLUCENT "1"')
-    if mat.self_illum:
+    if emit_self_illum:
         lines.append('\tF_SELF_ILLUM "1"')
 
     lines.extend(
@@ -545,13 +605,14 @@ def render_vmat_text(
         )
         if mat.alpha_test:
             lines.append('\tg_flAlphaTestReference "0.500"')
-    if mat.self_illum:
+    if emit_self_illum:
+        si_mask = self_illum_tex or color
         lines.extend(
             [
                 "",
                 "\t//---- Self Illum ----",
                 '\tg_flSelfIllumScale "1.500"',
-                f'\tTextureSelfIllumMask "{color}"',
+                f'\tTextureSelfIllumMask "{si_mask}"',
             ]
         )
 
@@ -765,6 +826,20 @@ def export_map_assets_and_materials(
             if t_mask is not None:
                 trans_tex = t_mask.relative_to(out).as_posix().lower()
 
+        self_illum_tex: str | None = None
+        allow_self_illum: bool | None = None
+        if mat.self_illum:
+            explicit_si = _tex_rel_to_png(mat.params.get("$selfillummask"), converted_pngs)
+            if explicit_si is not None:
+                self_illum_tex = explicit_si
+                allow_self_illum = True
+            elif color_tex is not None:
+                si_path, allow_self_illum = ensure_self_illum_mask(
+                    out / color_tex, mat_path=mat.path
+                )
+                if si_path is not None:
+                    self_illum_tex = si_path.relative_to(out).as_posix().lower()
+
         if normal_tex is None and color_tex is not None:
             normal_tex = synthesized_normal_for_png.get(color_tex)
             rough_tex = synthesized_rough_for_png.get(color_tex)
@@ -787,6 +862,8 @@ def export_map_assets_and_materials(
             normal_tex=normal_tex,
             rough_tex=rough_tex,
             trans_tex=trans_tex,
+            self_illum_tex=self_illum_tex,
+            allow_self_illum=allow_self_illum,
             water_flow_tex=water_flow_tex,
             water_noise_tex=water_noise_tex,
             color_tex2=color_tex2,

@@ -136,6 +136,7 @@ class VmapPatchSummary(BaseModel):
     generated_weather_vpcfs: list[str] = Field(default_factory=list)
     rain_map_params_injected: bool = False
     fixed_dangling_filters: int = 0
+    fixed_interactive_buttons: int = 0
     fixed_surf_entities: int = 0
     converted_soundevents: int = 0
     rewritten_sound_io: int = 0
@@ -2021,6 +2022,74 @@ def patch_dangling_filters_kv2(
     return patched, fixed
 
 
+def patch_interactive_buttons_kv2(kv2_text: str) -> tuple[str, int]:
+    """Fix Source 1 `func_button` / `momentary_rot_button` brushes that CS2 `+use` cannot hit.
+
+    1. Source 1 buttons textured with `toolsplayerclip`/`toolsclip` compile to CS2
+       `conditionallysolid` (`playerclip`) hulls that `+use` (`E`) raycasts pass straight through;
+       remap them to `materials/tools/toolsinvisible.vmat` (`default` solid invisible).
+    2. Gently expand those embedded invisible console button meshes (`scales = "1.16 1.16 1.16"`)
+       so CS2's strict `+use` raycast hits the button before the enclosing `prop_static` console.
+    """
+    if '"func_button"' not in kv2_text and '"momentary_rot_button"' not in kv2_text:
+        return kv2_text, 0
+
+    clip_re = re.compile(
+        r'"materials/tools/tools(?:playerclip|clip|npcclip|blockbullets)\.vmat"',
+        flags=re.IGNORECASE,
+    )
+    invis_mat = "materials/tools/toolsinvisible.vmat"
+    fixed = 0
+    lines = kv2_text.splitlines(keepends=True)
+    out_lines: list[str] = []
+    i = 0
+    while i < len(lines):
+        if (
+            lines[i].strip() == '"CMapEntity"'
+            and i + 1 < len(lines)
+            and lines[i + 1].strip() == "{"
+        ):
+            depth = 0
+            j = i + 1
+            while j < len(lines):
+                depth += lines[j].count("{") - lines[j].count("}")
+                if depth == 0:
+                    break
+                j += 1
+            blk = "".join(lines[i : j + 1])
+            is_btn = any(
+                f'"classname" "string" "{c}"' in blk
+                for c in ("func_button", "func_rot_button", "momentary_rot_button")
+            )
+            if is_btn and clip_re.search(blk):
+                blk = clip_re.sub(f'"{invis_mat}"', blk)
+                # Slightly expand the embedded child CMapMesh so +use clears enclosing console props
+                blk = re.sub(
+                    r'("CMapMesh".*?"scales"\s+"vector3"\s+)"1 1 1"',
+                    r'\1"1.16 1.16 1.16"',
+                    blk,
+                    count=1,
+                    flags=re.DOTALL,
+                )
+                fixed += 1
+            out_lines.append(blk)
+            i = j + 1
+            continue
+        out_lines.append(lines[i])
+        i += 1
+
+    out = "".join(out_lines)
+    if fixed > 0 and invis_mat not in out.split('"world" "CMapWorld"')[0]:
+        out = re.sub(
+            r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+            rf'\1\t\t"{invis_mat}",\n',
+            out,
+            count=1,
+        )
+        out = re.sub(rf'("{re.escape(invis_mat)}"),(\s*\])', r"\1\2", out)
+    return out, fixed
+
+
 def patch_beam_entities_kv2(
     kv2_text: str,
     *,
@@ -2946,6 +3015,7 @@ def patch_imported_vmap_lighting_and_probes(
         )
         env_text, n_surf = patch_surf_entities_kv2(env_text, is_surf_map=is_surf_map)
         env_text, n_flt = patch_dangling_filters_kv2(env_text, valid_targetnames)
+        env_text, n_btn = patch_interactive_buttons_kv2(env_text)
         n_snd = 0
         if sound_map:
             env_text, n_snd, targets = patch_audio_entities_kv2(env_text, sound_map)
@@ -2962,6 +3032,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_weather > 0
             or n_surf > 0
             or n_flt > 0
+            or n_btn > 0
             or n_snd > 0
             or n_io > 0
             or n_ze_io > 0
@@ -2975,6 +3046,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.injected_weather_particles += n_weather
             summary.fixed_surf_entities += n_surf
             summary.fixed_dangling_filters += n_flt
+            summary.fixed_interactive_buttons += n_btn
             summary.converted_soundevents += n_snd
             summary.rewritten_sound_io += n_io
             summary.rewritten_ze_hud_io += n_ze_io
@@ -2989,6 +3061,7 @@ def patch_imported_vmap_lighting_and_probes(
         gp_text, n_gp_parts = patch_particle_entities_kv2(gp_text, cs2_index=cs2_index)
         gp_text, n_gp_surf = patch_surf_entities_kv2(gp_text, is_surf_map=is_surf_map)
         gp_text, n_gp_flt = patch_dangling_filters_kv2(gp_text, valid_targetnames)
+        gp_text, n_gp_btn = patch_interactive_buttons_kv2(gp_text)
         n_gp_snd = 0
         if sound_map:
             gp_text, n_gp_snd, targets = patch_audio_entities_kv2(gp_text, sound_map)
@@ -3005,6 +3078,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_gp_parts > 0
             or n_gp_surf > 0
             or n_gp_flt > 0
+            or n_gp_btn > 0
             or n_gp_snd > 0
             or n_gp_io > 0
             or n_ze_ent > 0
@@ -3016,6 +3090,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.remapped_particles += n_gp_parts
             summary.fixed_surf_entities += n_gp_surf
             summary.fixed_dangling_filters += n_gp_flt
+            summary.fixed_interactive_buttons += n_gp_btn
             summary.converted_soundevents += n_gp_snd
             summary.rewritten_sound_io += n_gp_io
             summary.injected_ze_bridge_entities += n_ze_ent

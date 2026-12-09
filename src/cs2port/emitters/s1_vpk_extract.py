@@ -21,6 +21,7 @@ from cs2port.emitters.materials import (
     _convert_vtf_worker,
     _safe_rel_path,
     _tex_rel_to_png,
+    ensure_self_illum_mask,
     ensure_translucency_mask,
     ensure_water_textures,
     infer_base_roughness,
@@ -734,12 +735,29 @@ def extract_s1_vpk_assets(
                 out_root, water_norm
             )
 
+        self_illum_tex: str | None = None
+        allow_self_illum: bool | None = None
+        if mat.self_illum:
+            if mat.params.get("$selfillummask"):
+                cand_si = _normalize_vtf_rel(mat.params["$selfillummask"])[:-4] + ".png"
+                if (out_root / cand_si).exists():
+                    self_illum_tex = cand_si
+                    allow_self_illum = True
+            if self_illum_tex is None and color_png is not None:
+                si_path, allow_self_illum = ensure_self_illum_mask(
+                    out_root / color_png, mat_path=mat.path
+                )
+                if si_path is not None:
+                    self_illum_tex = si_path.relative_to(out_root).as_posix().lower()
+
         vmat_text = render_vmat_text(
             mat,
             color_tex=color_png,
             normal_tex=normal_tex,
             rough_tex=rough_tex,
             trans_tex=trans_tex,
+            self_illum_tex=self_illum_tex,
+            allow_self_illum=allow_self_illum,
             water_flow_tex=water_flow_tex,
             water_noise_tex=water_noise_tex,
             color_tex2=color_png2,
@@ -799,11 +817,20 @@ def extract_s1_vpk_assets(
             if (out_root / cand_r2).exists():
                 rough_tex2 = cand_r2
 
+        si_tex_bf: str | None = None
+        allow_si_bf: bool | None = None
+        if mat.self_illum and color_png is not None:
+            si_p, allow_si_bf = ensure_self_illum_mask(out_root / color_png, mat_path=mat.path)
+            if si_p is not None:
+                si_tex_bf = si_p.relative_to(out_root).as_posix().lower()
+
         vmat_text = render_vmat_text(
             mat,
             color_tex=color_png,
             normal_tex=normal_tex,
             rough_tex=rough_tex,
+            self_illum_tex=si_tex_bf,
+            allow_self_illum=allow_si_bf,
             color_tex2=color_png2,
             normal_tex2=normal_tex2,
             rough_tex2=rough_tex2,
