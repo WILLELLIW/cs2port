@@ -26,15 +26,20 @@ from cs2port.emitters.sounds import (
     export_sounds_and_soundevents,
 )
 from cs2port.emitters.vmap_patch import (
+    AtmosphereMode,
+    AtmosphereProfile,
     VmapPatchSummary,
     patch_imported_vmap_lighting_and_probes,
     patch_skybox3d_vmap_kv2,
+    resolve_atmosphere_profile,
     select_cs2_sky_material,
 )
 from cs2port.emitters.vscript_ts import VScriptExportSummary, export_vscripts_to_cs_script
 from cs2port.emitters.ze_bridge import ZeBridgeSummary, export_ze_bridge
 
 __all__ = [
+    "AtmosphereMode",
+    "AtmosphereProfile",
     "CompileResult",
     "MapImportResult",
     "MaterialExportSummary",
@@ -60,6 +65,7 @@ __all__ = [
     "patch_imported_vmap_lighting_and_probes",
     "patch_skybox3d_vmap_kv2",
     "patch_vmdl_missing_materials",
+    "resolve_atmosphere_profile",
     "select_cs2_sky_material",
     "write_addon_info",
     "write_tour_config",

@@ -1177,6 +1177,196 @@ def test_3d_skybox_extract_kv2_patch_and_vis_flags(tmp_path: Path, monkeypatch: 
     assert captured_cmds[4].count("-vis") == 1
 
 
+def test_dark_rain_atmosphere_fog_precipitation_and_skybox_shell(tmp_path: Path) -> None:
+    from cs2port.emitters.skybox3d import extract_3d_skybox_from_vmf
+    from cs2port.emitters.vmap_patch import (
+        FogSpec,
+        extract_vmf_precipitations,
+        inject_precipitation_particles_kv2,
+        patch_lighting_kv2_text,
+        resolve_atmosphere_profile,
+        select_cs2_sky_material,
+    )
+    from cs2port.ir.models import EntityGraphIR, EntityNode, LightingIR, MapMeta, MapProjectIR
+
+    def _box(sid: int, x0: int, y0: int, z0: int, x1: int, y1: int, z1: int, mat: str) -> str:
+        def _s(i: int, p: str, u: str, v: str) -> str:
+            return (
+                f'    side\n    {{\n      "id" "{i}"\n'
+                f'      "plane" "{p}"\n      "material" "{mat}"\n'
+                f'      "uaxis" "{u}"\n      "vaxis" "{v}"\n    }}\n'
+            )
+
+        uv_xy = ("[1 0 0 0] 0.25", "[0 -1 0 0] 0.25")
+        uv_yz = ("[0 1 0 0] 0.25", "[0 0 -1 0] 0.25")
+        uv_xz = ("[1 0 0 0] 0.25", "[0 0 -1 0] 0.25")
+        return (
+            f'  solid\n  {{\n    "id" "{sid}"\n'
+            + _s(sid * 10 + 1, f"({x0} {y1} {z1}) ({x1} {y1} {z1}) ({x1} {y0} {z1})", *uv_xy)
+            + _s(sid * 10 + 2, f"({x0} {y0} {z0}) ({x1} {y0} {z0}) ({x1} {y1} {z0})", *uv_xy)
+            + _s(sid * 10 + 3, f"({x0} {y1} {z1}) ({x0} {y0} {z1}) ({x0} {y0} {z0})", *uv_yz)
+            + _s(sid * 10 + 4, f"({x1} {y1} {z0}) ({x1} {y0} {z0}) ({x1} {y0} {z1})", *uv_yz)
+            + _s(sid * 10 + 5, f"({x1} {y1} {z1}) ({x0} {y1} {z1}) ({x0} {y1} {z0})", *uv_xz)
+            + _s(sid * 10 + 6, f"({x1} {y0} {z0}) ({x0} {y0} {z0}) ({x0} {y0} {z1})", *uv_xz)
+            + "  }\n"
+        )
+
+    # Simulate blackout: main room + distant large TOOLSSKYBOX chamber with tiny prop brush next to sky_camera
+    raw_vmf = tmp_path / "ze_obj_blackout_test.vmf"
+    raw_vmf.write_text(
+        'world\n{\n  "id" "1"\n  "classname" "worldspawn"\n  "skyname" "italy"\n'
+        + _box(2, -1000, -1000, -32, 1000, 1000, 0, "CONCRETE/FLOOR")
+        + _box(3, -1000, -1000, 0, -984, 1000, 256, "CONCRETE/WALL")
+        + _box(4, 984, -1000, 0, 1000, 1000, 256, "CONCRETE/WALL")
+        + _box(5, -1000, 984, 0, 1000, 1000, 256, "CONCRETE/WALL")
+        + _box(6, -1000, -1000, 0, 1000, -984, 256, "CONCRETE/WALL")
+        # 3D skybox shell around (5000, 8000, -2100) + tiny floating brush right near sky_camera
+        + _box(7, 4000, 7000, -1400, 6000, 9000, -1380, "TOOLS/TOOLSSKYBOX")
+        + _box(8, 4000, 7000, -2600, 6000, 9000, -2580, "TOOLS/TOOLSSKYBOX")
+        + _box(9, 4000, 7000, -2580, 4020, 9000, -1400, "TOOLS/TOOLSSKYBOX")
+        + _box(10, 4950, 7950, -2140, 4960, 7990, -2130, "CONCRETE/ROCK")
+        + "}\n"
+        + 'entity\n{\n  "id" "20"\n  "classname" "light_environment"\n'
+        + '  "origin" "0 0 200"\n  "_light" "33 33 32 45"\n  "_ambient" "121 122 123 20"\n}\n'
+        + 'entity\n{\n  "id" "21"\n  "classname" "env_fog_controller"\n'
+        + '  "origin" "0 0 128"\n  "fogenable" "1"\n  "fogcolor" "72 81 88"\n'
+        + '  "fogstart" "1250"\n  "fogend" "4000"\n  "fogmaxdensity" "1"\n}\n'
+        + 'entity\n{\n  "id" "22"\n  "classname" "sky_camera"\n'
+        + '  "origin" "5000 8000 -2100"\n  "scale" "16"\n  "fogenable" "1"\n'
+        + '  "fogcolor" "72 81 88"\n  "fogstart" "5000"\n  "fogend" "32500"\n}\n'
+        + 'entity\n{\n  "id" "23"\n  "classname" "func_precipitation"\n'
+        + '  "targetname" "rain"\n  "preciptype" "4"\n  "renderamt" "35"\n'
+        + _box(24, -1000, -1000, 0, 1000, 1000, 640, "TOOLS/TOOLSTRIGGER")
+        + "}\n",
+        encoding="utf-8",
+    )
+
+    ir = MapProjectIR(
+        meta=MapMeta(
+            source_path=str(raw_vmf),
+            source_format="vmf",
+            map_name="ze_obj_blackout_test",
+        ),
+        lighting=LightingIR(skybox_name="italy"),
+        entities=EntityGraphIR(
+            nodes=[
+                EntityNode(index=0, classname="info_player_counterterrorist", origin=(0.0, 0.0, 32.0)),
+                EntityNode(index=1, classname="func_precipitation", origin=(0.0, 0.0, 320.0)),
+            ]
+        ),
+    )
+
+    # 1. Verify skybox3d shell seeding captures ALL 4 skybox brushes (not just tiny brush #10)
+    sky3d = extract_3d_skybox_from_vmf(raw_vmf, tmp_path / "main.vmf", tmp_path / "sky.vmf")
+    assert sky3d.found is True
+    assert sky3d.extracted_brushes == 4
+
+    # 2. Verify automatic dark_rain detection & sky_rain_night_01 selection despite skyname="italy"
+    profile = resolve_atmosphere_profile(ir, raw_vmf=raw_vmf, atmosphere="auto")
+    assert profile.mode == "dark_rain"
+    assert profile.has_rain is True
+    assert profile.fog is not None and profile.fog.enabled is True
+    assert profile.fog.color == "72 81 88"
+
+    idx = Cs2AssetIndex(
+        cs2_root="fake",
+        materials=[
+            "materials/skybox/cs_italy_s2_skybox_2.vmat",
+            "materials/skybox/sky_rain_night_01.vmat",
+            "materials/skybox/sky_overcast_01.vmat",
+        ],
+        particles=[
+            "particles/rain_fx/rain_sheet.vpcf",
+            "particles/rain_fx/rain_volume.vpcf",
+            "particles/rain_fx/snow_drift.vpcf",
+        ],
+    )
+    assert (
+        select_cs2_sky_material(ir, idx, atmosphere_mode=profile.mode)
+        == "materials/skybox/sky_rain_night_01.vmat"
+    )
+    assert (
+        resolve_atmosphere_profile(ir, raw_vmf=raw_vmf, atmosphere="daylight").mode
+        == "daylight"
+    )
+
+    # 3. Verify dark_rain lighting + fog falloff fix (4.0 -> 1.15) + postprocess exposure lock
+    sample_lighting = (
+        '"$prefix_element$"\n{\n\t"map_asset_references" "string_array" \n\t[\n\t]\n}\n'
+        '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n'
+        '\t\t"CMapEntity"\n\t\t{\n\t\t\t"nodeID" "int" "2"\n'
+        '\t\t\t"entity_properties" "EditGameClassProps"\n\t\t\t{\n'
+        '\t\t\t\t"classname" "string" "env_gradient_fog"\n'
+        '\t\t\t\t"StartDisabled" "string" "1"\n'
+        '\t\t\t\t"fogcolor" "string" "72 81 88"\n'
+        '\t\t\t\t"fogfalloffexponent" "string" "4.000000"\n'
+        "\t\t\t}\n\t\t},\n"
+        '\t\t"CMapEntity"\n\t\t{\n\t\t\t"nodeID" "int" "3"\n'
+        '\t\t\t"entity_properties" "EditGameClassProps"\n\t\t\t{\n'
+        '\t\t\t\t"classname" "string" "light_environment"\n'
+        '\t\t\t\t"color" "string" "33 33 32"\n'
+        '\t\t\t\t"brightness" "string" "0.17"\n'
+        '\t\t\t\t"directlight" "string" "1"\n'
+        '\t\t\t\t"indirectlight" "string" "1"\n'
+        '\t\t\t\t"skyintensity" "string" "0.08"\n'
+        '\t\t\t\t"skytexture" "string" ""\n'
+        '\t\t\t}\n\t\t\t"hitNormal" "vector3" "0 0 1"\n\t\t\t"angles" "qangle" "7 155 0"\n\t\t},\n'
+        '\t\t"CMapEntity"\n\t\t{\n\t\t\t"nodeID" "int" "4"\n'
+        '\t\t\t"entity_properties" "EditGameClassProps"\n\t\t\t{\n'
+        '\t\t\t\t"classname" "string" "env_sky"\n'
+        '\t\t\t\t"targetname" "string" "default_sky"\n'
+        '\t\t\t\t"skyname" "string" ""\n'
+        '\t\t\t\t"brightnessscale" "string" "1.0"\n'
+        "\t\t\t}\n\t\t},\n"
+        '\t\t"CMapEntity"\n\t\t{\n\t\t\t"nodeID" "int" "5"\n'
+        '\t\t\t"entity_properties" "EditGameClassProps"\n\t\t\t{\n'
+        '\t\t\t\t"classname" "string" "post_processing_volume"\n'
+        '\t\t\t\t"minexposure" "string" "0.5"\n'
+        '\t\t\t\t"maxexposure" "string" "1.25"\n'
+        "\t\t\t}\n\t\t}\n\t]\n}\n"
+    )
+    patched = patch_lighting_kv2_text(
+        sample_lighting,
+        sky_vmat="materials/skybox/sky_rain_night_01.vmat",
+        atmosphere_mode="dark_rain",
+        fog_spec=FogSpec(enabled=True, color="72 81 88", start=1250.0, end=4000.0),
+    )
+    assert '"brightness" "string" "0.28"' in patched
+    assert '"skyintensity" "string" "0.42"' in patched
+    assert '"brightnessscale" "string" "0.55"' in patched
+    assert '"fogfalloffexponent" "string" "1.15"' in patched
+    assert '"StartDisabled" "string" "0"' in patched
+    assert '"minexposure" "string" "0.75"' in patched
+    assert '"maxexposure" "string" "0.95"' in patched
+    assert '"angles" "qangle" "26 155 0"' in patched
+
+    # 4. Verify func_precipitation -> native rain_sheet.vpcf + rain_volume.vpcf particle emitters
+    precips = extract_vmf_precipitations(raw_vmf)
+    assert len(precips) == 1
+    assert precips[0]["preciptype"] == 4
+
+    sample_env = (
+        '"$prefix_element$"\n{\n\t"map_asset_references" "string_array" \n\t[\n\t]\n}\n'
+        '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n\t]\n}\n'
+    )
+    patched_env, n_weather = inject_precipitation_particles_kv2(
+        sample_env,
+        precips,
+        ir=ir,
+        cs2_index=idx,
+        enhance_rain_volume=True,
+    )
+    assert n_weather >= 5
+    assert '"particles/rain_fx/rain_sheet.vpcf"' in patched_env
+    assert '"particles/rain_fx/rain_volume.vpcf"' in patched_env
+    assert '"start_active" "string" "1"' in patched_env
+    assert "cs2port_weather_0" in patched_env
+    # Idempotency check
+    _, n_again = inject_precipitation_particles_kv2(patched_env, precips, ir=ir, cs2_index=idx)
+    assert n_again == 0
+
+
+
 
 
 

@@ -13,6 +13,7 @@ from rich.table import Table
 from cs2port import __version__
 from cs2port.benchmark import render_benchmark_html, run_benchmark_suite
 from cs2port.emitters import (
+    AtmosphereMode,
     S1VpkExtractSummary,
     Skybox3DSummary,
     Source1VpkBank,
@@ -30,6 +31,7 @@ from cs2port.emitters import (
     patch_imported_vmap_lighting_and_probes,
     patch_skybox3d_vmap_kv2,
     patch_vmdl_missing_materials,
+    resolve_atmosphere_profile,
     select_cs2_sky_material,
     write_addon_info,
     write_tour_config,
@@ -417,9 +419,19 @@ def port(
         str | None,
         typer.Option(
             "--sky",
-            help="手动指定 CS2 原生天空盒 .vmat（如 sky_overcast_01）；默认按地图氛围自动匹配。",
+            help="手动指定 CS2 原生天空盒 .vmat（如 sky_rain_night_01）；默认按氛围自动匹配。",
         ),
     ] = None,
+    atmosphere: Annotated[
+        str,
+        typer.Option(
+            "--atmosphere",
+            help=(
+                "画面光照与雾效氛围模式：auto（自动识别）/ dark_rain（暗夜阴雨）"
+                "/ overcast（阴天）/ daylight（白天）。"
+            ),
+        ),
+    ] = "auto",
     model_fallback: Annotated[
         bool,
         typer.Option(
@@ -709,8 +721,21 @@ def port(
         map_name=map_name,
     )
 
+    if atmosphere not in {"auto", "dark_rain", "overcast", "daylight"}:
+        console.print(
+            f"[red]无效的 --atmosphere: {atmosphere}，可选 auto / dark_rain / overcast / daylight。[/red]"
+        )
+        raise typer.Exit(code=1)
+    atmo_mode: AtmosphereMode = atmosphere  # type: ignore[assignment]
+
     dmx_exe = Path(env_report.cs2_source1import).parent / "dmxconvert.exe"
-    sky_vmat_resolved = select_cs2_sky_material(ir, cs2_index, sky_override=sky)
+    atmo_profile = resolve_atmosphere_profile(ir, raw_vmf=raw_vmf, atmosphere=atmo_mode)
+    sky_vmat_resolved = select_cs2_sky_material(
+        ir,
+        cs2_index,
+        sky_override=sky,
+        atmosphere_mode=atmo_profile.mode,
+    )
     if sky3d.found:
         sky_imp = import_vmf_to_vmap(
             Path(env_report.cs2_source1import),
@@ -730,9 +755,10 @@ def port(
                 sky_vmat=sky_vmat_resolved,
                 scale=sky3d.scale,
                 translated_bbox=sky3d.translated_bbox,
+                atmosphere_mode=atmo_profile.mode,
             )
 
-    # Patch empty env_sky / under-lit light_environment / sparse LPVs / 3D skybox ref via dmxconvert
+    # Patch empty env_sky / light_environment / fog / weather / LPVs / 3D skybox ref via dmxconvert
     patch_summary: VmapPatchSummary | None = None
     if imp_res.vmap_path and dmx_exe.exists():
         patch_summary = patch_imported_vmap_lighting_and_probes(
@@ -742,6 +768,7 @@ def port(
             ir,
             cs2_index=cs2_index,
             sky_override=sky,
+            atmosphere=atmo_mode,
             raw_vmf=raw_vmf,
             fix_indoor_lights=boost_indoor_lights,
             sound_message_to_event=sound_summary.message_to_event,
@@ -754,8 +781,15 @@ def port(
             if patch_summary.skybox_3d_injected and sky3d.skybox_vmap_rel
             else ""
         )
+        weather_note = (
+            f"、天气粒子（+{patch_summary.injected_weather_particles} 组）"
+            if patch_summary.injected_weather_particles
+            else ""
+        )
         console.print(
-            f"  已自动修复天空盒 (`{patch_summary.selected_sky_vmat}`){sky3d_note}、"
+            f"  已自动修复氛围（`{patch_summary.atmosphere_mode}` / `{patch_summary.selected_sky_vmat}`"
+            f" / 雾 {patch_summary.patched_fog_entities} / 曝光锁 {patch_summary.patched_exposure_volumes}）"
+            f"{sky3d_note}{weather_note}、"
             f"室内异常光源（{patch_summary.fixed_env_lights} 盏）、"
             f"动态模型初始动画（{patch_summary.fixed_prop_dynamic_anims} 个）、"
             f"粒子重定向（{patch_summary.remapped_particles} 个）、"
@@ -823,15 +857,21 @@ def port(
     table.add_row("source1import 生成 .vmap", vmap_label)
     if patch_summary is not None:
         table.add_row(
-            "天空盒 / 室内灯 / 探针 / LMRes",
-            f"{Path(patch_summary.selected_sky_vmat).stem} / "
-            f"{patch_summary.fixed_env_lights} 盏 / +{patch_summary.injected_probe_count} 组 / "
+            "氛围 / 天空盒 / 雾 / 探针 / LMRes",
+            f"{patch_summary.atmosphere_mode} / {Path(patch_summary.selected_sky_vmat).stem} / "
+            f"雾 {patch_summary.patched_fog_entities} / +{patch_summary.injected_probe_count} 探针 / "
             f"+{patch_summary.injected_lightmap_res_volumes} 体积",
         )
-        if patch_summary.remapped_particles or patch_summary.fixed_surf_entities:
+        if (
+            patch_summary.remapped_particles
+            or patch_summary.injected_weather_particles
+            or patch_summary.fixed_surf_entities
+        ):
             table.add_row(
-                "粒子映射 / Surf 传送与坡面修补",
-                f"{patch_summary.remapped_particles} 粒子 / {patch_summary.fixed_surf_entities} 处",
+                "粒子映射 / 天气粒子 / Surf 修补",
+                f"{patch_summary.remapped_particles} 重映射 / "
+                f"+{patch_summary.injected_weather_particles} 天气 / "
+                f"{patch_summary.fixed_surf_entities} Surf",
             )
         if patch_summary.skybox_3d_injected and sky3d.skybox_vmap_rel:
             table.add_row(

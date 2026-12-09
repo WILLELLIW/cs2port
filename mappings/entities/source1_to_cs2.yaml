@@ -69,9 +69,9 @@ valve_excluded_entities:
     fix_hint: "改用 env_gradient_fog 或 env_cubemap_fog。"
   - classname: func_precipitation
     action: manual_review
-    severity: warn
-    reason: "Legacy rain/snow brush entity is excluded in CS2."
-    fix_hint: "在 CS2 中改用 info_particle_system 天气粒子。"
+    severity: info
+    reason: "CS2 excludes legacy func_precipitation brushes; cs2port auto-converts volumes into native CS2 particles/rain_fx/ emitters."
+    fix_hint: "cs2port 已在导出时按原笔刷范围自动替换为 CS2 原生雨雪粒子（rain_sheet / rain_volume / snow_drift），可在 Hammer 2 中微调密度。"
   - classname: point_spotlight
     action: manual_review
     severity: info

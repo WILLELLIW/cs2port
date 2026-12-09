@@ -180,16 +180,40 @@ def extract_3d_skybox_from_vmf(
     bboxes = [b.get_bbox() for b in vmf.brushes]
     sx, sy, sz = cam_origin
 
-    # Seed with brushes whose padded AABB contains sky_camera
-    seed_idxs = [
-        i
-        for i, (bmin, bmax) in enumerate(bboxes)
-        if bmin.x - seed_pad <= sx <= bmax.x + seed_pad
-        and bmin.y - seed_pad <= sy <= bmax.y + seed_pad
-        and bmin.z - seed_pad <= sz <= bmax.z + seed_pad
-    ]
+    # Prefer seeding from enclosing TOOLSSKYBOX ceiling/floor brushes directly above/below
+    # sky_camera so tall ocean/mountain skyboxes don't get stuck on a tiny floating brush
+    # sitting near sky_camera (as in ze_obj_blackout_v1).
+    sky_shell_seeds: list[tuple[float, int]] = []
+    for i, brush in enumerate(vmf.brushes):
+        if not any("toolsskybox" in s.mat.lower() for s in brush.sides):
+            continue
+        bmin, bmax = bboxes[i]
+        if (
+            bmin.x - 64.0 <= sx <= bmax.x + 64.0
+            and bmin.y - 64.0 <= sy <= bmax.y + 64.0
+        ):
+            dz = max(bmin.z - sz, 0.0, sz - bmax.z)
+            if dz <= 2048.0:
+                sky_shell_seeds.append((dz, i))
+
+    seed_idxs: list[int] = []
+    if sky_shell_seeds:
+        sky_shell_seeds.sort(key=lambda item: item[0])
+        # Take the closest enclosing skybox ceiling/floor pair (within 2048u)
+        seed_idxs = [idx for _, idx in sky_shell_seeds[:2]]
+
     if not seed_idxs:
-        # Fallback: pick nearest brush within 2048u in case sky_camera floats inside a tall dome
+        # Next fallback: brushes whose padded AABB contains sky_camera
+        seed_idxs = [
+            i
+            for i, (bmin, bmax) in enumerate(bboxes)
+            if bmin.x - seed_pad <= sx <= bmax.x + seed_pad
+            and bmin.y - seed_pad <= sy <= bmax.y + seed_pad
+            and bmin.z - seed_pad <= sz <= bmax.z + seed_pad
+        ]
+
+    if not seed_idxs:
+        # Final fallback: pick nearest brush within 2048u in case sky_camera floats inside a tall dome
         best_idx = -1
         best_d2 = 2048.0 * 2048.0
         for i, (bmin, bmax) in enumerate(bboxes):
@@ -335,6 +359,21 @@ def extract_3d_skybox_from_vmf(
     if light_env_template is not None:
         sky_sun = _copy_entity_into(sky_vmf, light_env_template)
         sky_sun["origin"] = "0 0 128"
+
+    # Mirror fog from sky_camera into the 3D skybox as env_fog_controller when enabled
+    if str(sky_cam.get("fogenable", "0")).strip() in {"1", "true", "True"}:
+        sky_fog = sky_vmf.create_ent(
+            classname="env_fog_controller",
+            origin="0 0 64",
+            targetname="cs2port_skybox_fog",
+            fogenable="1",
+            fogcolor=str(sky_cam.get("fogcolor", "72 81 88")),
+            fogcolor2=str(sky_cam.get("fogcolor2", sky_cam.get("fogcolor", "72 81 88"))),
+            fogstart=str(sky_cam.get("fogstart", "2000")),
+            fogend=str(sky_cam.get("fogend", "12000")),
+            fogmaxdensity=str(sky_cam.get("fogmaxdensity", "1")),
+        )
+        _ = sky_fog
 
     translated_bbox = (
         (smin[0] - sx, smin[1] - sy, smin[2] - sz),

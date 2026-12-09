@@ -36,7 +36,8 @@ Instead of running an opaque all-or-nothing script, `cs2port` executes a determi
   - `onnx`: lightweight built-in multi-scale ONNX Runtime filter graph, or any custom `--onnx-model`.
   - `deepbump`: on-demand downloader (`cs2port pbr-model download deepbump`) for the open-source `HugoTini/DeepBump` 256×256 tiled normal/curvature model with SHA-256 verification and automatic OpenGL `+Y` → Source 2 DirectX `-Y` normal conversion.
 
-### Lighting & VRAD3 Quality
+### Lighting, Atmosphere & VRAD3 Quality
+- **Atmosphere & Weather Preservation (`--atmosphere`)**: Automatically classifies dark/rainy, overcast, and daylight maps (`auto` / `dark_rain` / `overcast` / `daylight`)—selecting matching skyboxes (such as `sky_rain_night_01.vmat`), fixing `source1import`'s quartic `env_gradient_fog` falloff (`4.0 → 1.15`), locking master `post_processing_volume` auto-exposure on night maps, and converting Source 1 `func_precipitation` volumes into native CS2 `particles/rain_fx/` emitters (`rain_sheet.vpcf`, `rain_volume.vpcf`, `snow_drift.vpcf`).
 - **Auto `toolslightmapres` Volumes**: Automatically encloses playable areas (excluding extracted 3D skybox cavities) with valid `toolslightmapres.vmat` meshes so VRAD3 concentrates lightmap resolution indoors instead of wasting texels on distant geometry.
 - **Room-Anchored LPVs + Outdoor Safety Net**: Splits playable space into compact `48u` room-anchored indoor light probe volumes (`indoor_outdoor_level = 1`) paired with one low-priority voxelized outdoor fallback volume (`indoor_outdoor_level = -2`, `108u`)—preventing outdoor skybox bleed inside dark rooms while keeping weapons and props properly lit on rooftops.
 - **Indoor Light Calibration**: Compensates Source 1 point/spot light falloff under Source 2's physical lighting model.
@@ -125,9 +126,9 @@ cs2port pbr-model download deepbump
 cs2port port path/to/map.bsp `
   --addon my_cs2_addon --pbr-mode deepbump --compile-map --compile-preset fast
 
-# Fast lighting/material iteration on very large maps (skip heavy -vis)
+# Fast lighting/material iteration on very large maps (skip heavy -vis; optional --atmosphere dark_rain)
 cs2port port path/to/large_ze_map.bsp `
-  --addon my_cs2_addon --compile-map --compile-preset fast --no-vis
+  --addon my_cs2_addon --atmosphere auto --compile-map --compile-preset fast --no-vis
 ```
 
 Compile presets:

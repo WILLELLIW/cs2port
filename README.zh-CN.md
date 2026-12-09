@@ -36,7 +36,8 @@
   - `onnx`：内置轻量多尺度 ONNX Runtime 滤波图，或通过 `--onnx-model` 加载自定义 `.onnx` 权重。
   - `deepbump`：通过 `cs2port pbr-model download deepbump` 按需拉取并校验开源 `HugoTini/DeepBump`（256×256 分块法线与曲率粗糙度模型），自动将 OpenGL `+Y` 法线翻转为 Source 2 DirectX `-Y`。
 
-### 光照与 VRAD3 画质修补
+### 光照、雨雾氛围与 VRAD3 画质修补
+- **氛围与雨雪自动保真（`--atmosphere`）**：支持自动识别或手动指定画面氛围（`auto` / `dark_rain` / `overcast` / `daylight`），在暗夜阴雨图自动匹配 `sky_rain_night_01.vmat`、把 `source1import` 偏陡的 `env_gradient_fog` 衰减指数由 `4.0` 校正回接近 Source 1 线性的 `1.15`、锁定主 `post_processing_volume` 自动曝光避免暗场泛灰，并按原 `func_precipitation` 笔刷范围自动替换为 CS2 原生 `particles/rain_fx/` 天气粒子（`rain_sheet.vpcf`、`rain_volume.vpcf`、`snow_drift.vpcf`）。
 - **自动注入 `toolslightmapres` 体积**：围绕可游玩区域（排除已拆出的 3D 天空盒）自动生成合法 `toolslightmapres.vmat` 体积，让 VRAD3 把静态光照图密度集中在室内与主战场。
 - **室内分区 LPV + 室外安全网**：按房间切分 `48u` 高优先级室内探针（`indoor_outdoor_level = 1`），并叠加 1 组低优先级体素化室外安全网（`indoor_outdoor_level = -2`、`108u`），兼顾暗房不透入室外天空光、屋顶边缘武器不变黑。
 - **室内点光源衰减补偿**：自动换算 Source 1 室内暗点光源在 Source 2 物理光照模型下的亮度与范围。
@@ -125,9 +126,9 @@ cs2port pbr-model download deepbump
 cs2port port path/to/map.bsp `
   --addon my_cs2_addon --pbr-mode deepbump --compile-map --compile-preset fast
 
-# 超大地图快速迭代灯光/材质（跳过耗时的 -vis）
+# 超大地图快速迭代灯光/材质（跳过耗时的 -vis，并支持 --atmosphere dark_rain 等模式覆写）
 cs2port port path/to/large_ze_map.bsp `
-  --addon my_cs2_addon --compile-map --compile-preset fast --no-vis
+  --addon my_cs2_addon --atmosphere auto --compile-map --compile-preset fast --no-vis
 ```
 
 编译预设说明：

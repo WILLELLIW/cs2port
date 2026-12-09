@@ -15,7 +15,7 @@ import subprocess
 import sys
 import uuid
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import yaml
 from pydantic import BaseModel
@@ -89,16 +89,45 @@ _DEFAULT_SKIES = [
 ]
 
 
+AtmosphereMode = Literal["auto", "dark_rain", "overcast", "daylight"]
+ResolvedAtmosphereMode = Literal["dark_rain", "overcast", "daylight"]
+
+
+class FogSpec(BaseModel):
+    """Normalized Source 1 distance fog parameters for CS2 `env_gradient_fog`."""
+
+    enabled: bool = False
+    color: str = "72 81 88"
+    start: float = 1250.0
+    end: float = 4000.0
+    max_opacity: float = 1.0
+
+
+class AtmosphereProfile(BaseModel):
+    """Resolved lighting, fog, rain, and exposure mood profile for a ported map."""
+
+    mode: ResolvedAtmosphereMode = "daylight"
+    has_rain: bool = False
+    has_snow: bool = False
+    has_ash: bool = False
+    sun_luminance: float | None = None
+    fog: FogSpec | None = None
+
+
 class VmapPatchSummary(BaseModel):
     """Summary of automated post-import .vmap sky, lighting, and probe fixes."""
 
     selected_sky_vmat: str
+    atmosphere_mode: ResolvedAtmosphereMode = "daylight"
     patched_lighting_prefab: bool = False
+    patched_fog_entities: int = 0
+    patched_exposure_volumes: int = 0
     patched_environment_lights: bool = False
     fixed_env_lights: int = 0
     fixed_prop_dynamic_anims: int = 0
     fixed_beam_entities: int = 0
     remapped_particles: int = 0
+    injected_weather_particles: int = 0
     fixed_surf_entities: int = 0
     converted_soundevents: int = 0
     rewritten_sound_io: int = 0
@@ -110,11 +139,185 @@ class VmapPatchSummary(BaseModel):
     skybox_3d_injected: bool = False
 
 
+def _parse_rgb_intensity(raw: str | None) -> tuple[tuple[int, int, int], float] | None:
+    if not raw:
+        return None
+    parts = str(raw).strip().split()
+    if len(parts) < 3:
+        return None
+    try:
+        r, g, b = int(float(parts[0])), int(float(parts[1])), int(float(parts[2]))
+        inten = float(parts[3]) if len(parts) >= 4 else 200.0
+    except ValueError:
+        return None
+    return (r, g, b), inten
+
+
+def extract_vmf_precipitations(vmf_path: Path) -> list[dict[str, Any]]:
+    """Extract Source 1 `func_precipitation` brush volumes (rain / snow / ash) from a `.vmf`."""
+    if not vmf_path.exists():
+        return []
+    try:
+        with vmf_path.open("r", encoding="utf-8", errors="ignore") as f:
+            vmf = VMF.parse(Keyvalues.parse(f))
+    except Exception:
+        return []
+
+    out: list[dict[str, Any]] = []
+    for ent in vmf.entities:
+        if str(ent.get("classname", "")).strip().lower() != "func_precipitation":
+            continue
+        try:
+            ptype = int(float(str(ent.get("preciptype", "0")).strip()))
+        except ValueError:
+            ptype = 0
+        try:
+            density = float(str(ent.get("renderamt", "50")).strip())
+        except ValueError:
+            density = 50.0
+        targetname = str(ent.get("targetname", "")).strip()
+        for s_idx, solid in enumerate(ent.solids):
+            bmin, bmax = solid.get_bbox()
+            out.append(
+                {
+                    "targetname": targetname,
+                    "solid_index": s_idx,
+                    "preciptype": ptype,
+                    "density": density,
+                    "min_xyz": (float(bmin.x), float(bmin.y), float(bmin.z)),
+                    "max_xyz": (float(bmax.x), float(bmax.y), float(bmax.z)),
+                }
+            )
+    return out
+
+
+def resolve_atmosphere_profile(
+    ir: MapProjectIR,
+    *,
+    raw_vmf: Path | None = None,
+    atmosphere: AtmosphereMode = "auto",
+) -> AtmosphereProfile:
+    """Detect (or apply explicit override for) a map's lighting, fog, and weather atmosphere."""
+    has_rain = False
+    has_snow = False
+    has_ash = False
+    sun_lum: float | None = None
+    fog: FogSpec | None = None
+
+    # Gather quick entity hints from IR first
+    for n in ir.entities.nodes:
+        cls = n.classname.lower()
+        if cls == "func_precipitation":
+            # Default to rain if raw_vmf isn't available to refine preciptype
+            has_rain = True
+
+    if raw_vmf is not None and raw_vmf.exists():
+        try:
+            with raw_vmf.open("r", encoding="utf-8", errors="ignore") as f:
+                vmf = VMF.parse(Keyvalues.parse(f))
+            has_rain = False
+            for ent in vmf.entities:
+                cls = str(ent.get("classname", "")).strip().lower()
+                if cls == "func_precipitation":
+                    try:
+                        pt = int(float(str(ent.get("preciptype", "0")).strip()))
+                    except ValueError:
+                        pt = 0
+                    if pt in {0, 4, 6}:
+                        has_rain = True
+                    elif pt in {1, 3, 7}:
+                        has_snow = True
+                    elif pt in {2, 5}:
+                        has_ash = True
+                elif cls == "light_environment" and sun_lum is None:
+                    parsed = _parse_rgb_intensity(ent.get("_light"))
+                    if parsed is not None:
+                        (r, g, b), inten = parsed
+                        sun_lum = (max(r, g, b) / 255.0) * (max(0.0, inten) / 255.0)
+                elif cls == "env_fog_controller" and fog is None:
+                    enabled = str(ent.get("fogenable", "0")).strip().lower() in {"1", "true"}
+                    col = str(ent.get("fogcolor", "72 81 88")).strip() or "72 81 88"
+                    try:
+                        fstart = float(str(ent.get("fogstart", "1250")).strip())
+                    except ValueError:
+                        fstart = 1250.0
+                    try:
+                        fend = float(str(ent.get("fogend", "4000")).strip())
+                    except ValueError:
+                        fend = 4000.0
+                    try:
+                        fmax = float(str(ent.get("fogmaxdensity", "1")).strip())
+                    except ValueError:
+                        fmax = 1.0
+                    fog = FogSpec(
+                        enabled=enabled,
+                        color=col,
+                        start=fstart,
+                        end=max(fstart + 256.0, fend),
+                        max_opacity=max(0.05, min(1.0, fmax)),
+                    )
+        except Exception:
+            pass
+
+    if atmosphere in {"dark_rain", "overcast", "daylight"}:
+        resolved_mode: ResolvedAtmosphereMode = atmosphere
+        return AtmosphereProfile(
+            mode=resolved_mode,
+            has_rain=has_rain,
+            has_snow=has_snow,
+            has_ash=has_ash,
+            sun_luminance=sun_lum,
+            fog=fog,
+        )
+
+    # Automatic atmosphere classification from authentic Source 1 lighting + weather + fog
+    fog_max_rgb = 255
+    if fog is not None and fog.enabled:
+        parsed_fog = _parse_rgb_intensity(fog.color)
+        if parsed_fog is not None:
+            fog_max_rgb = max(parsed_fog[0])
+
+    probe_text = f"{ir.meta.map_name} {ir.lighting.skybox_name or ''}".lower()
+    dark_name_hint = any(
+        kw in probe_text for kw in ("blackout", "night", "dark", "midnight", "storm", "silent_hill")
+    )
+    overcast_name_hint = any(
+        kw in probe_text for kw in ("overcast", "cloudy", "rain", "borealis", "fog", "winter")
+    )
+
+    fog_active = fog is not None and fog.enabled
+    if (
+        (has_rain and ((sun_lum is not None and sun_lum < 0.28) or fog_max_rgb < 130 or dark_name_hint))
+        or (sun_lum is not None and sun_lum < 0.12 and fog_active and fog_max_rgb < 130)
+        or (dark_name_hint and (sun_lum is not None and sun_lum < 0.20))
+    ):
+        resolved_mode = "dark_rain"
+    elif (
+        has_rain
+        or has_snow
+        or (fog is not None and fog.enabled and sun_lum is not None and sun_lum < 0.45)
+        or overcast_name_hint
+    ):
+        resolved_mode = "overcast"
+    else:
+        resolved_mode = "daylight"
+
+    return AtmosphereProfile(
+        mode=resolved_mode,
+        has_rain=has_rain,
+        has_snow=has_snow,
+        has_ash=has_ash,
+        sun_luminance=sun_lum,
+        fog=fog,
+    )
+
+
 def select_cs2_sky_material(
     ir: MapProjectIR,
     cs2_index: Cs2AssetIndex | None = None,
     *,
     sky_override: str | None = None,
+    atmosphere_mode: ResolvedAtmosphereMode | None = None,
 ) -> str:
     """Pick a verified CS2 native skybox .vmat matching the map's mood & legacy skyname."""
     if sky_override:
@@ -125,8 +328,25 @@ def select_cs2_sky_material(
             cand = f"{cand}.vmat"
         return cand
 
-    probe_text = f"{ir.meta.map_name} {ir.lighting.skybox_name or ''}".lower()
     candidates: list[str] = []
+    if atmosphere_mode == "dark_rain":
+        candidates.extend(
+            [
+                "materials/skybox/sky_rain_night_01.vmat",
+                "materials/skybox/sky_overcast_01.vmat",
+                "materials/skybox/sky_de_train03.vmat",
+            ]
+        )
+    elif atmosphere_mode == "overcast":
+        candidates.extend(
+            [
+                "materials/skybox/sky_overcast_01.vmat",
+                "materials/skybox/sky_de_train03.vmat",
+                "materials/skybox/sky_csgo_cloudy01.vmat",
+            ]
+        )
+
+    probe_text = f"{ir.meta.map_name} {ir.lighting.skybox_name or ''}".lower()
     for keywords, skies in _SKY_SEMANTIC_RULES:
         if any(kw in probe_text for kw in keywords):
             candidates.extend(skies)
@@ -165,8 +385,14 @@ def _convert_vmap_to_kv2(dmxconvert_exe: Path, src_vmap: Path, dst_kv2: Path) ->
         raise RuntimeError(f"dmxconvert failed on {src_vmap.name}: {msg}")
 
 
-def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
-    """Patch env_sky and light_environment inside a KV2 lighting_prefab.vmap."""
+def patch_lighting_kv2_text(
+    kv2_text: str,
+    *,
+    sky_vmat: str,
+    atmosphere_mode: ResolvedAtmosphereMode = "daylight",
+    fog_spec: FogSpec | None = None,
+) -> str:
+    """Patch env_sky, light_environment, env_gradient_fog & exposure in a lighting_prefab.vmap."""
     out = kv2_text
 
     # 1. Ensure sky_vmat is registered in $prefix_element$ map_asset_references
@@ -178,8 +404,18 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
             count=1,
         )
 
-    # 2. Patch env_sky block: fill empty skyname with verified CS2 skybox .vmat
+    # 2. Patch env_sky block: fill empty skyname and calibrate brightness/tint to atmosphere mood
     sky_targetname = "default_sky"
+    sky_brightness = (
+        "0.55"
+        if atmosphere_mode == "dark_rain"
+        else ("0.9" if atmosphere_mode == "overcast" else "1.0")
+    )
+    sky_tint = (
+        "150 165 180"
+        if atmosphere_mode == "dark_rain"
+        else ("215 225 235" if atmosphere_mode == "overcast" else "255 255 255")
+    )
 
     def _fix_env_sky(match: re.Match[str]) -> str:
         nonlocal sky_targetname
@@ -205,9 +441,11 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
         )
         block = re.sub(
             r'"brightnessscale"\s+"string"\s+"[^"]*"',
-            '"brightnessscale" "string" "1.0"',
+            f'"brightnessscale" "string" "{sky_brightness}"',
             block,
         )
+        if atmosphere_mode != "daylight":
+            block = _upsert_kv2_string_prop(block, "tint_color", sky_tint)
         block = re.sub(
             r'"StartDisabled"\s+"string"\s+"[^"]*"',
             '"StartDisabled" "string" "0"',
@@ -222,10 +460,7 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
         flags=re.DOTALL,
     )
 
-    # 3. Patch light_environment block:
-    #    - In Source 2 (verified in lights_base.fgd), skytexture references env_sky's targetname
-    #    - directlight = "3" (Stationary) lights dynamic viewmodels/players + bakes GI + cubemaps
-    #    - indirectlight = "1" (Baked) matches Valve's official CS2 template
+    # 3. Patch light_environment block according to resolved atmosphere mood
     def _fix_light_env(match: re.Match[str]) -> str:
         block = match.group(0)
         if '"skytexture"' in block:
@@ -245,8 +480,6 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
                 f'"skytexture" "string" "{sky_targetname}"',
                 f'"skytexture" "string" "{sky_targetname}"\n\t\t\t\t\t"skydirectlight" "string" "1"',
             )
-        # Use Valve's official CS2 template settings: directlight="1" (Baked) + baked_light_indexing="1"
-        # so VRAD3 bakes direct sun occlusion into LPVs and sunlight never leaks onto indoor func_doors.
         block = re.sub(r'"directlight"\s+"string"\s+"[^"]*"', '"directlight" "string" "1"', block)
         block = re.sub(r'"indirectlight"\s+"string"\s+"[^"]*"', '"indirectlight" "string" "1"', block)
         block = re.sub(r'"rendertocubemaps"\s+"string"\s+"[^"]*"', '"rendertocubemaps" "string" "1"', block)
@@ -267,47 +500,68 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
             cur_br = float(m_br.group(1)) if m_br else 0.0
         except ValueError:
             cur_br = 0.0
-        if cur_br < 1.0:
-            block = re.sub(
-                r'"brightness"\s+"string"\s+"[^"]*"',
-                '"brightness" "string" "1.5"',
-                block,
-            )
-
         m_si = re.search(r'"skyintensity"\s+"string"\s+"([^"]*)"', block)
         try:
             cur_si = float(m_si.group(1)) if m_si else 0.0
         except ValueError:
             cur_si = 0.0
-        if cur_si < 0.70:
-            block = re.sub(
-                r'"skyintensity"\s+"string"\s+"[^"]*"',
-                '"skyintensity" "string" "0.85"',
-                block,
-            )
 
-        # Lift near-black sun color (e.g. "33 33 32") so outdoor lighting stays legible
-        m_col = re.search(r'"color"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
-        if m_col and max(int(m_col.group(1)), int(m_col.group(2)), int(m_col.group(3))) < 110:
-            block = re.sub(
-                r'"color"\s+"string"\s+"[^"]*"',
-                '"color" "string" "205 215 230"',
-                block,
-            )
+        if atmosphere_mode == "dark_rain":
+            # Faithfully preserve moody dark-rain silhouettes (no bright daytime washout),
+            # keeping just enough cool overcast/moon directional rim so props & terrain stay legible.
+            target_br = "0.28"
+            target_si = "0.42"
+            block = _upsert_kv2_string_prop(block, "brightness", target_br)
+            block = _upsert_kv2_string_prop(block, "skyintensity", target_si)
+            block = _upsert_kv2_string_prop(block, "color", "115 135 160")
+            block = _upsert_kv2_string_prop(block, "skycolor", "110 125 140")
+            block = _upsert_kv2_string_prop(block, "skyambientbounce", "60 72 88")
+            min_pitch = 26.0
+        elif atmosphere_mode == "overcast":
+            if cur_br < 0.65:
+                block = _upsert_kv2_string_prop(block, "brightness", "0.70")
+            if cur_si < 0.65:
+                block = _upsert_kv2_string_prop(block, "skyintensity", "0.75")
+            m_col = re.search(r'"color"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if m_col and max(int(m_col.group(1)), int(m_col.group(2)), int(m_col.group(3))) < 110:
+                block = _upsert_kv2_string_prop(block, "color", "175 190 210")
+            m_scol = re.search(r'"skycolor"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if m_scol and max(int(m_scol.group(1)), int(m_scol.group(2)), int(m_scol.group(3))) < 130:
+                block = _upsert_kv2_string_prop(block, "skycolor", "155 170 190")
+            min_pitch = 34.0
+        else:
+            if cur_br < 1.0:
+                block = re.sub(
+                    r'"brightness"\s+"string"\s+"[^"]*"',
+                    '"brightness" "string" "1.5"',
+                    block,
+                )
+            if cur_si < 0.70:
+                block = re.sub(
+                    r'"skyintensity"\s+"string"\s+"[^"]*"',
+                    '"skyintensity" "string" "0.85"',
+                    block,
+                )
+            m_col = re.search(r'"color"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if m_col and max(int(m_col.group(1)), int(m_col.group(2)), int(m_col.group(3))) < 110:
+                block = re.sub(
+                    r'"color"\s+"string"\s+"[^"]*"',
+                    '"color" "string" "205 215 230"',
+                    block,
+                )
+            m_scol = re.search(r'"skycolor"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if m_scol and max(int(m_scol.group(1)), int(m_scol.group(2)), int(m_scol.group(3))) < 130:
+                block = re.sub(
+                    r'"skycolor"\s+"string"\s+"[^"]*"',
+                    '"skycolor" "string" "165 185 210"',
+                    block,
+                )
+            min_pitch = 38.0
 
-        m_scol = re.search(r'"skycolor"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
-        if m_scol and max(int(m_scol.group(1)), int(m_scol.group(2)), int(m_scol.group(3))) < 130:
-            block = re.sub(
-                r'"skycolor"\s+"string"\s+"[^"]*"',
-                '"skycolor" "string" "165 185 210"',
-                block,
-            )
-
-        # Lift near-horizontal sun pitch (< 18 deg) so sunlight reaches streets over perimeter walls
         def _lift_pitch(ang_match: re.Match[str]) -> str:
             p, y, r = float(ang_match.group(1)), float(ang_match.group(2)), float(ang_match.group(3))
             if abs(p) < 18.0:
-                return f'"angles" "qangle" "38 {y:g} {r:g}"'
+                return f'"angles" "qangle" "{min_pitch:g} {y:g} {r:g}"'
             return ang_match.group(0)
 
         block = re.sub(
@@ -324,6 +578,82 @@ def patch_lighting_kv2_text(kv2_text: str, *, sky_vmat: str) -> str:
         out,
         flags=re.DOTALL,
     )
+
+    # 4. Fix source1import's quartic env_gradient_fog falloff (exponent=4.0 crushes mid-range fog!)
+    target_fog_exp = (
+        "1.15"
+        if atmosphere_mode == "dark_rain"
+        else ("1.35" if atmosphere_mode == "overcast" else "1.5")
+    )
+
+    def _fix_gradient_fog(match: re.Match[str]) -> str:
+        blk = match.group(0)
+        m_exp = re.search(r'"fogfalloffexponent"\s+"string"\s+"([^"]*)"', blk)
+        try:
+            cur_exp = float(m_exp.group(1)) if m_exp else 4.0
+        except ValueError:
+            cur_exp = 4.0
+        if cur_exp >= 2.5 or atmosphere_mode == "dark_rain":
+            blk = _upsert_kv2_string_prop(blk, "fogfalloffexponent", target_fog_exp)
+        if atmosphere_mode == "dark_rain":
+            blk = _upsert_kv2_string_prop(blk, "StartDisabled", "0")
+        return blk
+
+    has_grad_fog = '"classname" "string" "env_gradient_fog"' in out
+    if has_grad_fog:
+        out = re.sub(
+            r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"env_gradient_fog"[^}]*\}',
+            _fix_gradient_fog,
+            out,
+            flags=re.DOTALL,
+        )
+    elif fog_spec is not None and fog_spec.enabled:
+        # Inject native CS2 env_gradient_fog when source1import omitted env_fog_controller
+        existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+        nid = (max(existing_ids) + 1) if existing_ids else 700
+        fog_blk = _build_kv2_point_entity(
+            node_id=nid,
+            classname="env_gradient_fog",
+            targetname="cs2port_gradient_fog",
+            origin="0 0 64",
+            extra_props={
+                "StartDisabled": "0",
+                "fogcolor": fog_spec.color,
+                "fogstrength": "1.0",
+                "fogmaxopacity": f"{fog_spec.max_opacity:.2f}",
+                "fogstart": f"{fog_spec.start:.1f}",
+                "fogend": f"{fog_spec.end:.1f}",
+                "fogfalloffexponent": target_fog_exp,
+                "heightfog": "0",
+                "fadetime": "0",
+                "farz": "-1",
+            },
+        )
+        world_pos = out.find('"world" "CMapWorld"')
+        if world_pos != -1:
+            cm = re.search(r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)', out[world_pos:])
+            if cm:
+                ins = world_pos + cm.end()
+                is_empty = out[ins:].lstrip().startswith("]")
+                out = out[:ins] + fog_blk + ("\n" if is_empty else ",\n") + out[ins:]
+
+    # 5. Lock master post_processing_volume auto-exposure on dark_rain maps so CS2 doesn't wash
+    #    out dark stormy silhouettes into bright grey twilight.
+    if atmosphere_mode == "dark_rain" and '"classname" "string" "post_processing_volume"' in out:
+        def _fix_postprocess(match: re.Match[str]) -> str:
+            blk = match.group(0)
+            blk = _upsert_kv2_string_prop(blk, "enableexposure", "1")
+            blk = _upsert_kv2_string_prop(blk, "minexposure", "0.75")
+            blk = _upsert_kv2_string_prop(blk, "maxexposure", "0.95")
+            return blk
+
+        out = re.sub(
+            r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*"classname"\s+"string"\s+"post_processing_volume"[^}]*\}',
+            _fix_postprocess,
+            out,
+            flags=re.DOTALL,
+        )
+
     return out
 
 
@@ -2070,6 +2400,252 @@ def inject_skybox_reference_kv2(
     return out[:insert_at] + entity_blk + suffix + out[insert_at:], True
 
 
+def _build_weather_particle_kv2(
+    *,
+    node_id: int,
+    targetname: str,
+    effect_name: str,
+    origin: tuple[float, float, float],
+    yaw: float = 0.0,
+) -> str:
+    ox, oy, oz = origin
+    ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
+    return (
+        '\t\t\t"CMapEntity"\n'
+        "\t\t\t{\n"
+        f'\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        f'\t\t\t\t"nodeID" "int" "{node_id}"\n'
+        f'\t\t\t\t"referenceID" "uint64" "{ref_hex}"\n'
+        '\t\t\t\t"children" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableTargetKeys" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"variableNames" "string_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"relayPlugData" "DmePlugList"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"names" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"dataTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"plugTypes" "int_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        '\t\t\t\t\t"descriptions" "string_array" \n\t\t\t\t\t[\n\t\t\t\t\t]\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"connectionsData" "element_array" \n'
+        "\t\t\t\t[\n"
+        "\t\t\t\t]\n"
+        '\t\t\t\t"entity_properties" "EditGameClassProps"\n'
+        "\t\t\t\t{\n"
+        f'\t\t\t\t\t"id" "elementid" "{uuid.uuid4()}"\n'
+        '\t\t\t\t\t"classname" "string" "info_particle_system"\n'
+        f'\t\t\t\t\t"targetname" "string" "{targetname}"\n'
+        f'\t\t\t\t\t"effect_name" "string" "{effect_name}"\n'
+        '\t\t\t\t\t"start_active" "string" "1"\n'
+        '\t\t\t\t\t"clientSideEntity" "string" "0"\n'
+        '\t\t\t\t\t"useLocalOffset" "string" "0"\n'
+        '\t\t\t\t\t"no_save" "string" "0"\n'
+        '\t\t\t\t\t"snapshot_mesh" "string" "-1"\n'
+        '\t\t\t\t\t"data_cp" "string" "-1"\n'
+        '\t\t\t\t\t"tint_cp" "string" "-1"\n'
+        '\t\t\t\t\t"tint_cp_color" "string" "255 255 255"\n'
+        "\t\t\t\t}\n\n"
+        '\t\t\t\t"hitNormal" "vector3" "0 0 1"\n'
+        '\t\t\t\t"isProceduralEntity" "bool" "0"\n'
+        f'\t\t\t\t"origin" "vector3" "{ox:.1f} {oy:.1f} {oz:.1f}"\n'
+        f'\t\t\t\t"angles" "qangle" "0 {yaw:g} 0"\n'
+        '\t\t\t\t"scales" "vector3" "1 1 1"\n'
+        '\t\t\t\t"transformLocked" "bool" "0"\n'
+        '\t\t\t\t"force_hidden" "bool" "0"\n'
+        '\t\t\t\t"editorOnly" "bool" "0"\n'
+        "\t\t\t}"
+    )
+
+
+def inject_precipitation_particles_kv2(
+    kv2_text: str,
+    precipitations: list[dict[str, Any]],
+    *,
+    ir: MapProjectIR | None = None,
+    cs2_index: Cs2AssetIndex | None = None,
+    enhance_rain_volume: bool = True,
+    max_sheet_emitters: int = 48,
+    max_volume_emitters: int = 12,
+) -> tuple[str, int]:
+    """Convert Source 1 `func_precipitation` brush volumes into native CS2 `particles/rain_fx/` emitters.
+
+    CS2's `csgo.fgd` explicitly `@exclude`s `func_precipitation`, and Valve's `de_train` /
+    `de_ancient_night` instead place CP0-only `info_particle_system` weather emitters:
+      - `particles/rain_fx/rain_sheet.vpcf`: 512u wide curtain falling -800 u/s for 0.5s (400u drop,
+        600u draw distance, auto roof/ground collision via `C_INIT_LifespanFromVelocity` + mist).
+      - `particles/rain_fx/rain_volume.vpcf`: Valve `de_train` outdoor rain streaks (no 600u cull).
+      - `particles/rain_fx/snow_drift.vpcf` / `particles/rain_fx/ash.vpcf`: snow / ash fallbacks.
+    """
+    if not precipitations or "cs2port_weather_" in kv2_text:
+        return kv2_text, 0
+
+    def _has_vpcf(rel: str) -> bool:
+        return cs2_index is None or cs2_index.has_particle(rel)
+
+    placements: list[tuple[str, tuple[float, float, float], float]] = []
+
+    # Filter out tiny doorway slivers when larger outdoor volumes exist
+    large_vols = [
+        p
+        for p in precipitations
+        if (p["max_xyz"][0] - p["min_xyz"][0]) >= 128.0
+        and (p["max_xyz"][1] - p["min_xyz"][1]) >= 128.0
+    ]
+    active_vols = large_vols or precipitations
+
+    total_area = sum(
+        max(1.0, (p["max_xyz"][0] - p["min_xyz"][0]) * (p["max_xyz"][1] - p["min_xyz"][1]))
+        for p in active_vols
+    )
+
+    for p in active_vols:
+        bmin = p["min_xyz"]
+        bmax = p["max_xyz"]
+        ptype = int(p.get("preciptype", 0))
+        dx = max(64.0, bmax[0] - bmin[0])
+        dy = max(64.0, bmax[1] - bmin[1])
+        dz = max(64.0, bmax[2] - bmin[2])
+
+        if ptype in {1, 3, 7}:
+            primary_fx = "particles/rain_fx/snow_drift.vpcf"
+            is_rain = False
+        elif ptype in {2, 5}:
+            primary_fx = "particles/rain_fx/ash.vpcf"
+            is_rain = False
+        else:
+            primary_fx = "particles/rain_fx/rain_sheet.vpcf"
+            is_rain = True
+
+        if not _has_vpcf(primary_fx):
+            continue
+
+        # Allocate emitter budget proportionally to volume area
+        vol_budget = max(1, int(round(max_sheet_emitters * ((dx * dy) / total_area))))
+        # Place rain_sheet 320u above the brush floor so its 400u fall passes cleanly through player
+        # eye height while staying inside its 600u draw distance; add an upper layer on tall bridges.
+        z_layers = [min(bmax[2] - 32.0, bmin[2] + 320.0)]
+        if is_rain and dz > 560.0 and vol_budget >= 8:
+            upper_z = min(bmax[2] - 24.0, bmin[2] + 580.0)
+            if upper_z - z_layers[0] >= 180.0:
+                z_layers.append(upper_z)
+
+        per_layer_budget = max(1, vol_budget // len(z_layers))
+        step = max(480.0, math.sqrt((dx * dy) / per_layer_budget))
+        nx = max(1, int(round(dx / step)))
+        ny = max(1, int(round(dy / step)))
+        while nx * ny > per_layer_budget and (nx > 1 or ny > 1):
+            if nx >= ny and nx > 1:
+                nx -= 1
+            elif ny > 1:
+                ny -= 1
+
+        for l_idx, z_val in enumerate(z_layers):
+            for ix in range(nx):
+                x_val = bmin[0] + (ix + 0.5) * (dx / nx)
+                for iy in range(ny):
+                    y_val = bmin[1] + (iy + 0.5) * (dy / ny)
+                    # Alternate 0 / 90 deg yaw so 512u rain sheets form a 3D cross-grid
+                    yaw = 90.0 if ((ix + iy + l_idx) % 2 == 1) else 0.0
+                    # Offset by -256u along the sheet's local +X axis so the 512u curtain centers on cell
+                    if is_rain:
+                        if yaw == 0.0:
+                            cx = max(bmin[0] + 32.0, x_val - 256.0)
+                            cy = y_val
+                        else:
+                            cx = x_val
+                            cy = max(bmin[1] + 32.0, y_val - 256.0)
+                    else:
+                        cx, cy = x_val, y_val
+                    placements.append((primary_fx, (cx, cy, z_val), yaw))
+
+        # Optional Valve de_train distant rain_volume emitters over outdoor playable landmarks
+        vol_fx = "particles/rain_fx/rain_volume.vpcf"
+        if is_rain and enhance_rain_volume and _has_vpcf(vol_fx) and dx * dy >= 512.0 * 512.0:
+            vol_pts: list[tuple[float, float, float]] = []
+            if ir is not None:
+                for node in ir.entities.nodes:
+                    if node.origin is None:
+                        continue
+                    ox, oy, oz = node.origin
+                    if (
+                        bmin[0] + 64.0 <= ox <= bmax[0] - 64.0
+                        and bmin[1] + 64.0 <= oy <= bmax[1] - 64.0
+                        and bmin[2] - 64.0 <= oz <= bmax[2] + 64.0
+                    ):
+                        vol_pts.append((ox, oy, min(bmax[2] - 48.0, oz + 180.0)))
+            selected_vol_pts: list[tuple[float, float, float]] = []
+            for pt in vol_pts:
+                if all(
+                    (pt[0] - q[0]) ** 2 + (pt[1] - q[1]) ** 2 >= 768.0 * 768.0
+                    for q in selected_vol_pts
+                ):
+                    selected_vol_pts.append(pt)
+                if len(selected_vol_pts) >= max_volume_emitters:
+                    break
+            if not selected_vol_pts:
+                # Fallback uniform sample across the outdoor precipitation box
+                vnx = max(1, min(4, int(round(dx / 1536.0))))
+                vny = max(1, min(3, int(round(dy / 1536.0))))
+                vz = min(bmax[2] - 48.0, bmin[2] + 220.0)
+                for ix in range(vnx):
+                    for iy in range(vny):
+                        if len(selected_vol_pts) >= max_volume_emitters:
+                            break
+                        selected_vol_pts.append(
+                            (
+                                bmin[0] + (ix + 0.5) * (dx / vnx),
+                                bmin[1] + (iy + 0.5) * (dy / vny),
+                                vz,
+                            )
+                        )
+            for pt in selected_vol_pts:
+                placements.append((vol_fx, pt, 0.0))
+
+    if not placements:
+        return kv2_text, 0
+
+    out = kv2_text
+    for fx in sorted({p[0] for p in placements}):
+        if fx not in out:
+            out = re.sub(
+                r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+                rf'\1\t\t"{fx}",\n',
+                out,
+                count=1,
+            )
+            out = re.sub(rf'("{re.escape(fx)}"),(\s*\])', r"\1\2", out)
+
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+    next_id = (max(existing_ids) + 1) if existing_ids else 12000
+    blocks = [
+        _build_weather_particle_kv2(
+            node_id=next_id + idx,
+            targetname=f"cs2port_weather_{idx}",
+            effect_name=fx,
+            origin=org,
+            yaw=yaw,
+        )
+        for idx, (fx, org, yaw) in enumerate(placements)
+    ]
+
+    world_pos = out.find('"world" "CMapWorld"')
+    if world_pos == -1:
+        return out, 0
+    cm = re.search(r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)', out[world_pos:])
+    if not cm:
+        return out, 0
+    ins = world_pos + cm.end()
+    is_empty = out[ins:].lstrip().startswith("]")
+    joined = ",\n".join(blocks) + ("\n" if is_empty else ",\n")
+    return out[:ins] + joined + out[ins:], len(blocks)
+
+
 def patch_skybox3d_vmap_kv2(
     dmxconvert_exe: Path,
     addon_content_root: Path,
@@ -2078,6 +2654,7 @@ def patch_skybox3d_vmap_kv2(
     sky_vmat: str,
     scale: int = 16,
     translated_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+    atmosphere_mode: ResolvedAtmosphereMode = "daylight",
 ) -> bool:
     """Patch an imported CS2 3D skybox `.vmap` and its prefabs for native compilation.
 
@@ -2095,12 +2672,16 @@ def patch_skybox3d_vmap_kv2(
     env_vmap = prefab_dir / f"{sky_map_name}_environment_prefab.vmap"
     cubemaps_vmap = prefab_dir / f"{sky_map_name}_cubemaps_prefab.vmap"
 
-    # 1. Patch lighting prefab (env_sky + light_environment)
+    # 1. Patch lighting prefab (env_sky + light_environment + skybox fog)
     if lighting_vmap.exists():
         tmp = lighting_vmap.with_suffix(".kv2.vmap")
         _convert_vmap_to_kv2(dmxconvert_exe, lighting_vmap, tmp)
         txt = tmp.read_text(encoding="utf-8", errors="ignore")
-        txt = patch_lighting_kv2_text(txt, sky_vmat=sky_vmat)
+        txt = patch_lighting_kv2_text(
+            txt,
+            sky_vmat=sky_vmat,
+            atmosphere_mode=atmosphere_mode,
+        )
         txt, _ = patch_sky_camera_kv2(txt, scale=scale)
         lighting_vmap.write_text(txt, encoding="utf-8")
         tmp.unlink(missing_ok=True)
@@ -2187,6 +2768,7 @@ def patch_imported_vmap_lighting_and_probes(
     *,
     cs2_index: Cs2AssetIndex | None = None,
     sky_override: str | None = None,
+    atmosphere: AtmosphereMode = "auto",
     raw_vmf: Path | None = None,
     fix_indoor_lights: bool = True,
     sound_message_to_event: dict[str, str] | None = None,
@@ -2195,11 +2777,21 @@ def patch_imported_vmap_lighting_and_probes(
     skybox_3d_vmap_rel: str | None = None,
 ) -> VmapPatchSummary:
     """Convert imported lighting, environment, audio & cubemap prefabs via dmxconvert and patch."""
-    sky_vmat = select_cs2_sky_material(ir, cs2_index, sky_override=sky_override)
-    summary = VmapPatchSummary(selected_sky_vmat=sky_vmat)
+    profile = resolve_atmosphere_profile(ir, raw_vmf=raw_vmf, atmosphere=atmosphere)
+    sky_vmat = select_cs2_sky_material(
+        ir,
+        cs2_index,
+        sky_override=sky_override,
+        atmosphere_mode=profile.mode,
+    )
+    summary = VmapPatchSummary(
+        selected_sky_vmat=sky_vmat,
+        atmosphere_mode=profile.mode,
+    )
     vmdl_idle_anims = discover_vmdl_default_idle_anims(addon_content_root)
     sound_map = sound_message_to_event or {}
     is_surf_map = ir.meta.map_archetype == "surf_kz"
+    precipitations = extract_vmf_precipitations(raw_vmf) if raw_vmf is not None else []
 
     prefab_dir = addon_content_root / "maps" / "prefabs" / map_name
     lighting_vmap = prefab_dir / f"{map_name}_lighting_prefab.vmap"
@@ -2211,8 +2803,12 @@ def patch_imported_vmap_lighting_and_probes(
     if lighting_vmap.exists():
         tmp_kv2 = lighting_vmap.with_suffix(".kv2.vmap")
         _convert_vmap_to_kv2(dmxconvert_exe, lighting_vmap, tmp_kv2)
+        orig_lighting = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
         patched = patch_lighting_kv2_text(
-            tmp_kv2.read_text(encoding="utf-8", errors="ignore"), sky_vmat=sky_vmat
+            orig_lighting,
+            sky_vmat=sky_vmat,
+            atmosphere_mode=profile.mode,
+            fog_spec=profile.fog,
         )
         patched, n_lm_vols = inject_lightmap_res_volumes_kv2(
             patched, ir, exclude_bbox=exclude_bbox
@@ -2220,6 +2816,12 @@ def patch_imported_vmap_lighting_and_probes(
         lighting_vmap.write_text(patched, encoding="utf-8")
         tmp_kv2.unlink(missing_ok=True)
         summary.patched_lighting_prefab = True
+        summary.patched_fog_entities = patched.count('"classname" "string" "env_gradient_fog"')
+        summary.patched_exposure_volumes = (
+            patched.count('"classname" "string" "post_processing_volume"')
+            if profile.mode == "dark_rain"
+            else 0
+        )
         summary.injected_lightmap_res_volumes = n_lm_vols
 
     converted_sound_targets: set[str] = set()
@@ -2249,6 +2851,13 @@ def patch_imported_vmap_lighting_and_probes(
         env_text, n_props = patch_prop_dynamic_anims_kv2(env_text, vmdl_idle_anims)
         env_text, n_beams = patch_beam_entities_kv2(env_text)
         env_text, n_parts = patch_particle_entities_kv2(env_text, cs2_index=cs2_index)
+        env_text, n_weather = inject_precipitation_particles_kv2(
+            env_text,
+            precipitations,
+            ir=ir,
+            cs2_index=cs2_index,
+            enhance_rain_volume=(profile.mode in {"dark_rain", "overcast"}),
+        )
         env_text, n_surf = patch_surf_entities_kv2(env_text, is_surf_map=is_surf_map)
         n_snd = 0
         if sound_map:
@@ -2263,6 +2872,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_props > 0
             or n_beams > 0
             or n_parts > 0
+            or n_weather > 0
             or n_surf > 0
             or n_snd > 0
             or n_io > 0
@@ -2274,6 +2884,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.fixed_prop_dynamic_anims += n_props
             summary.fixed_beam_entities += n_beams
             summary.remapped_particles += n_parts
+            summary.injected_weather_particles += n_weather
             summary.fixed_surf_entities += n_surf
             summary.converted_soundevents += n_snd
             summary.rewritten_sound_io += n_io
