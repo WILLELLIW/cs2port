@@ -46,6 +46,12 @@ a = Analysis(
     ],
     noarchive=False,
 )
+# Exclude Conda's legacy UCRT forwarder stubs so Windows 10/11 uses its native system UCRT
+a.binaries = [
+    b
+    for b in a.binaries
+    if not b[0].lower().startswith("api-ms-win-") and b[0].lower() != "ucrtbase.dll"
+]
 pyz = PYZ(a.pure)
 
 exe = EXE(

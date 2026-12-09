@@ -8,7 +8,8 @@
 [CmdletBinding()]
 param(
     [string]$PythonExe = "python",
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$SkipSmokeTest
 )
 
 $ErrorActionPreference = "Stop"
@@ -17,9 +18,22 @@ Push-Location $RepoRoot
 
 try {
     Write-Host "[1/4] Checking Python & PyInstaller..." -ForegroundColor Cyan
-    & $PythonExe -c "import PyInstaller, cs2port; print('PyInstaller', PyInstaller.__version__, 'cs2port', cs2port.__version__)"
+    $PyInfo = & $PythonExe -c "import sys, pathlib, PyInstaller, cs2port; print(pathlib.Path(sys.executable).resolve()); print('PyInstaller', PyInstaller.__version__, 'cs2port', cs2port.__version__)"
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller or cs2port is not installed in '$PythonExe'. Install with: pip install -e .[packaging]"
+    }
+    $ResolvedPyExe = ($PyInfo | Select-Object -First 1).Trim()
+    $PyVersionLine = ($PyInfo | Select-Object -Skip 1 -First 1)
+    Write-Host $PyVersionLine
+
+    # Conda environments place ffi.dll / libcrypto / tcl86t / tk86t under <env>\Library\bin.
+    # Prepend it to PATH so PyInstaller resolves and bundles all native runtime DLLs cleanly.
+    $PyDir = Split-Path -Parent $ResolvedPyExe
+    $CondaLibBin = Join-Path $PyDir "Library\bin"
+    $OldPath = $env:PATH
+    if (Test-Path $CondaLibBin) {
+        Write-Host "[Env] Detected Conda Library\bin -> $CondaLibBin" -ForegroundColor DarkCyan
+        $env:PATH = "$CondaLibBin;$PyDir;$env:PATH"
     }
 
     if ($Clean) {
@@ -29,6 +43,7 @@ try {
 
     Write-Host "[2/4] Building dist/cs2port via packaging/cs2port.spec..." -ForegroundColor Cyan
     & $PythonExe -m PyInstaller --noconfirm packaging/cs2port.spec
+    $env:PATH = $OldPath
     if ($LASTEXITCODE -ne 0) {
         throw "PyInstaller build failed with exit code $LASTEXITCODE"
     }
@@ -46,13 +61,23 @@ try {
         Copy-Item -Recurse -Force $ShowcaseSrc (Join-Path $DistDir "examples\ze_cs2port_showcase")
     }
 
-    Write-Host "[4/4] Running smoke tests against dist\cs2port\cs2port.exe..." -ForegroundColor Cyan
     $ExePath = Join-Path $DistDir "cs2port.exe"
-    & $ExePath --help | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Smoke test `--help` failed." }
+    if (-not $SkipSmokeTest) {
+        Write-Host "[4/4] Running smoke tests against dist\cs2port\cs2port.exe..." -ForegroundColor Cyan
+        $HelpOut = & $ExePath --help 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ($HelpOut -join "`n") -ForegroundColor Red
+            throw "Smoke test `--help` failed (exit=$LASTEXITCODE)."
+        }
 
-    & $ExePath doctor | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "Smoke test `doctor` failed." }
+        $DocOut = & $ExePath doctor 2>&1
+        if ($LASTEXITCODE -ne 0) {
+            Write-Host ($DocOut -join "`n") -ForegroundColor Red
+            throw "Smoke test `doctor` failed (exit=$LASTEXITCODE)."
+        }
+    } else {
+        Write-Host "[4/4] Skipped smoke tests (-SkipSmokeTest)." -ForegroundColor Yellow
+    }
 
     Write-Host "Build succeeded: $ExePath" -ForegroundColor Green
     Write-Host "  CLI usage: .\dist\cs2port\cs2port.exe --help"
