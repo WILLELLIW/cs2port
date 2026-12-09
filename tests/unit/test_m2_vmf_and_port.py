@@ -1778,6 +1778,41 @@ def test_skybox_occluder_extraction_and_kv2_injection(tmp_path: Path) -> None:
     assert n_occ2 == 0 and patched2 == patched
 
 
+def test_tour_cfg_avoids_buddha_red_x_and_glow_sprite_fallback(tmp_path: Path) -> None:
+    """Tour cfg omits buddha (CS2 bug #4411 red X) and env_particle_glow remaps missing light_glow01."""
+    from cs2port.emitters.map_import import write_tour_config
+    from cs2port.emitters.vmap_patch import patch_particle_entities_kv2
+
+    written = write_tour_config(tmp_path, "test_addon", "ze_test", auto_load=True)
+    assert len(written) == 2
+    for cfg in written:
+        txt = cfg.read_text(encoding="utf-8")
+        assert "buddha" not in txt
+        assert "sv_falldamage_scale 0" in txt
+        assert "sv_regeneration_force_on 1" in txt
+
+    kv2 = (
+        '"map_asset_references" "string_array"\n[\n'
+        '\t\t"materials/sprites/light_glow01.vtex",\n'
+        '\t\t"particles/cs2port_weather/cs2port_rain.vpcf"\n'
+        ']\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "info_particle_system"\n'
+        '\t"effect_name" "string" "particles/cs2port_weather/cs2port_rain.vpcf"\n'
+        '}\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "env_particle_glow"\n'
+        '\t"effect_textureOverride" "string" "materials/sprites/light_glow01.vtex"\n'
+        '}\n'
+    )
+    patched, count = patch_particle_entities_kv2(kv2)
+    assert count == 1
+    assert '"particles/cs2port_weather/cs2port_rain.vpcf"' in patched
+    assert '"materials/sprites/light_glow02.vtex"' in patched
+    assert "materials/sprites/light_glow01.vtex" not in patched
+
+
+
 
 
 

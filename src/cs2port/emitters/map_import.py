@@ -49,7 +49,10 @@ def write_tour_config(
     """Write CS2 solo tour/exploration configs (`cfg/cs2port_tour.cfg` and optional auto-load map cfg).
 
     Keeps rounds open for 60 minutes, disables round-end auto-reset, kicks bots, enables
-    noclip (`V` key), buddha/regen invulnerability, and infinite ammo for smooth map inspection.
+    noclip (`V` key), fast health regeneration, zero fall damage, and infinite ammo for smooth
+    map inspection. Intentionally avoids `buddha 1` due to CS2 engine bug #4411 (taking fatal
+    damage such as a ZE finale nuke while `buddha 1` is active locks a giant red X overlay onto
+    the player's screen until map reload).
     When `is_surf=True`, also applies CS2 Surf physics convars (`sv_airaccelerate 150`, bhop,
     zero stamina/fall damage) so Surf/KZ maps are immediately surfable without manual server setup.
     """
@@ -95,17 +98,17 @@ def write_tour_config(
         "mp_ignore_round_win_conditions 1",
         "mp_respawn_on_death_ct 1",
         "mp_respawn_on_death_t 1",
+        "mp_respawn_immunitytime 0",
         "mp_buy_anywhere 1",
         "mp_buytime 9999",
         "mp_maxmoney 65535",
         "mp_startmoney 65535",
         "sv_infinite_ammo 1",
-        "buddha 1",
-        "buddha_reset_hp 100",
+        "sv_falldamage_scale 0",
         "sv_regeneration_force_on 1",
         "bind v noclip",
         *surf_lines,
-        'echo "[cs2port] Tour mode active: 60m round, no bots, regen/buddha ON, press V for noclip."',
+        'echo "[cs2port] Tour mode active: 60m round, no bots, regen/no-fall-dmg ON, press V for noclip."',
     ]
 
     written: list[Path] = []

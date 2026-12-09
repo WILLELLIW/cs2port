@@ -2371,6 +2371,10 @@ def resolve_cs2_particle(
     if norm.endswith(".pcf"):
         norm = norm[:-4] + ".vpcf"
 
+    # 0. Preserve cs2port-emitted custom addon particles (e.g. cs2port_weather/cs2port_rain.vpcf)
+    if norm.startswith("particles/cs2port_") and norm.endswith(".vpcf"):
+        return norm
+
     # 1. Already a verified CS2 native .vpcf
     if cs2_index is not None and norm.endswith(".vpcf") and cs2_index.has_particle(norm):
         return norm
@@ -2420,18 +2424,34 @@ def resolve_cs2_particle(
     return fallback
 
 
+_MISSING_CS2_SPRITE_VTEX_FALLBACKS: dict[str, str] = {
+    # Legacy Source 1 sprite textures referenced by source1import env_particle_glow that
+    # do not exist in CS2 pak01_dir.vpk; map to verified stock CS2 glow sprites.
+    "materials/sprites/light_glow01.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/light_glow01_add.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/light_glow02_add.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/light_glow02_add_noz.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/light_glow03_add.vtex": "materials/sprites/light_glow03.vtex",
+    "materials/sprites/glow02.vtex": "materials/sprites/glow01.vtex",
+    "materials/sprites/glow05.vtex": "materials/sprites/glow04.vtex",
+}
+
+
 def patch_particle_entities_kv2(
     kv2_text: str,
     *,
     cs2_index: Cs2AssetIndex | None = None,
 ) -> tuple[str, int]:
-    """Remap missing Source 1 / custom `.pcf` info_particle_system effects to verified CS2 `.vpcf`."""
-    if '"info_particle_system"' not in kv2_text:
+    """Remap missing Source 1 particles and `env_particle_glow` sprite overrides to verified CS2 assets."""
+    has_ips = '"info_particle_system"' in kv2_text
+    has_glow = '"env_particle_glow"' in kv2_text
+    if not has_ips and not has_glow:
         return kv2_text, 0
 
     rules = _load_particle_rules()
     remapped = 0
     added_refs: list[str] = []
+    removed_sprite_refs: list[str] = []
 
     def _fix_particle(match: re.Match[str]) -> str:
         nonlocal remapped
@@ -2450,14 +2470,54 @@ def patch_particle_entities_kv2(
             return _set_kv2_string_prop(props, "effect_name", resolved)
         return props
 
-    out = re.sub(
-        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
-        r'"classname"\s+"string"\s+"info_particle_system"[^}]*\}',
-        _fix_particle,
-        kv2_text,
-        flags=re.DOTALL,
-    )
+    def _fix_glow_sprite(match: re.Match[str]) -> str:
+        nonlocal remapped
+        props = match.group(0)
+        m_tex = re.search(r'"effect_textureOverride"\s+"string"\s+"([^"]*)"', props)
+        if not m_tex:
+            return props
+        cur = m_tex.group(1).strip()
+        if not cur:
+            return props
+        norm = cur.replace("\\", "/").lower()
+        if norm.endswith("_c"):
+            norm = norm[:-2]
+        fallback = _MISSING_CS2_SPRITE_VTEX_FALLBACKS.get(norm)
+        if fallback and fallback != norm:
+            remapped += 1
+            if fallback not in added_refs:
+                added_refs.append(fallback)
+            if cur not in removed_sprite_refs:
+                removed_sprite_refs.append(cur)
+            return _set_kv2_string_prop(props, "effect_textureOverride", fallback)
+        return props
 
+    out = kv2_text
+    if has_ips:
+        out = re.sub(
+            r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+            r'"classname"\s+"string"\s+"info_particle_system"[^}]*\}',
+            _fix_particle,
+            out,
+            flags=re.DOTALL,
+        )
+    if has_glow:
+        out = re.sub(
+            r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+            r'"classname"\s+"string"\s+"env_particle_glow"[^}]*\}',
+            _fix_glow_sprite,
+            out,
+            flags=re.DOTALL,
+        )
+
+    for old_ref in removed_sprite_refs:
+        # Drop stale missing sprite reference from map_asset_references if unused
+        out = re.sub(
+            rf'^\s*"{re.escape(old_ref)}",?\r?\n',
+            "",
+            out,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
     for ref in added_refs:
         if ref not in out:
             out = re.sub(
