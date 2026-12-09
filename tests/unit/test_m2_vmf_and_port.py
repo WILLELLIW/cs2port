@@ -1658,6 +1658,77 @@ entity
     assert allow_lt is True and mask_lt == opaque_light
 
 
+def test_ze_bridge_moving_platform_carrier_strict_ts_and_fallback(tmp_path: Path) -> None:
+    """Maps with moving platforms enable cs_script carrier even without game_text/say."""
+    import shutil
+    import subprocess
+
+    from cs2port.emitters.vmap_patch import patch_ze_bridge_kv2
+    from cs2port.emitters.ze_bridge import _strip_ts_types_fallback, export_ze_bridge
+    from cs2port.ir.models import EntityGraphIR, EntityNode, MapMeta, MapProjectIR
+
+    ir = MapProjectIR(
+        meta=MapMeta(source_path="fake.bsp", source_format="bsp", map_name="ze_heli_test"),
+        entities=EntityGraphIR(
+            nodes=[
+                EntityNode(
+                    index=1,
+                    classname="func_tracktrain",
+                    targetname="Helicopter",
+                    kv={"target": "boat_path_1", "startspeed": "160"},
+                ),
+                EntityNode(
+                    index=2,
+                    classname="func_movelinear",
+                    targetname="elv_body",
+                    kv={"movedir": "-90 0 0", "speed": "15"},
+                ),
+            ],
+            connections=[],
+        ),
+    )
+
+    addon_dir = tmp_path / "addon_carrier"
+    bridge = export_ze_bridge(ir, addon_dir)
+    assert bridge.enabled is True
+    assert bridge.moving_platform_count == 2
+    assert bridge.hud_xml_rel is None
+    assert bridge.bridge_ts_rel == "maps/scripts/cs2port_ze_bridge.ts"
+    assert bridge.bridge_js_rel == "maps/scripts/cs2port_ze_bridge.js"
+    assert bridge.tsc_status in {"passed", "skipped"}
+
+    ts_src = (addon_dir / bridge.bridge_ts_rel).read_text(encoding="utf-8")
+    js_src = (addon_dir / bridge.bridge_js_rel).read_text(encoding="utf-8")
+    fallback_js = _strip_ts_types_fallback(ts_src)
+    for src in (ts_src, js_src, fallback_js):
+        assert "ENABLE_PLATFORM_CARRY = true" in src
+        assert "QueueAfterThinks(stepPlatformCarry)" in src
+        assert "Instance.TracePlayer(" in src
+        assert "pawn.Move(" in src
+        assert "Instance.OnPlayerJump(" in src
+        assert "cs2port_platform_debug" in src
+
+    # Ensure deterministic fallback JS has valid ES2022 module syntax
+    node_exe = shutil.which("node")
+    if node_exe:
+        chk = subprocess.run(
+            [node_exe, "--input-type=module", "--check"],
+            input=fallback_js,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+        assert chk.returncode == 0, f"fallback JS syntax error: {chk.stderr}"
+
+    gp_kv2 = '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n\t]\n}\n'
+    patched, n_ent, n_io = patch_ze_bridge_kv2(gp_kv2, bridge, inject_entities=True)
+    assert n_ent == 1
+    assert n_io == 0
+    assert '"cs2port_ze_script"' in patched
+    assert '"cs2port_hud_layout"' not in patched
+
+
+
 
 
 
