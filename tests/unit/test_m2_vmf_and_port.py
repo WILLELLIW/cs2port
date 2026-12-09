@@ -1511,6 +1511,44 @@ entity
     assert '"overrideParam" "string" "say_0"' in gp_patched
 
 
+def test_strip_missing_door_damage_stage_models(tmp_path: Path) -> None:
+    """Missing door_options damage1..damage6 models are stripped to prevent runtime ERROR doors."""
+    from cs2port.emitters.models import patch_vmdl_missing_materials
+
+    addon_root = tmp_path / "addon_door"
+    door_vmdl = addon_root / "models" / "props_doors" / "doormainmetalsmall01.vmdl"
+    door_vmdl.parent.mkdir(parents=True, exist_ok=True)
+    # Create only DM02 so we verify existing stages are preserved while missing ones are stripped
+    (addon_root / "models" / "props_doors" / "doormainmetalsmall01_dm02.vmdl").write_text(
+        "// exists\n", encoding="utf-8"
+    )
+    door_vmdl.write_text(
+        """{
+\tgame_class = "door_options"
+\tgame_keys =
+\t{
+\t\tdefaults =
+\t\t{
+\t\t\topen = "Doors.Metal.FullOpen1"
+\t\t\tdamage1 = "Props_Doors\\\\DoorMainMetalSmall01_DM02"
+\t\t\tdamage5 = "Props_Doors\\\\DoorMainMetalSmall01_DM06"
+\t\t\tdamage6 = "Props_Doors\\\\DoorMainMetalSmall01_DM07"
+\t\t}
+\t}
+}
+""",
+        encoding="utf-8",
+    )
+
+    patch_vmdl_missing_materials(addon_root, ["models/props_doors/doormainmetalsmall01.vmdl"])
+    out = door_vmdl.read_text(encoding="utf-8")
+    assert 'open = "Doors.Metal.FullOpen1"' in out
+    assert "DoorMainMetalSmall01_DM02" in out
+    assert "DoorMainMetalSmall01_DM06" not in out
+    assert "DoorMainMetalSmall01_DM07" not in out
+
+
+
 
 
 

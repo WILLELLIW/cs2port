@@ -300,6 +300,50 @@ def _fix_unnamed_bodygroup_choices(vmdl_text: str) -> tuple[str, bool]:
     return out, changed
 
 
+def _strip_missing_door_damage_models(
+    vmdl_text: str,
+    addon_root: Path,
+    *,
+    cs2_index: Cs2AssetIndex | None = None,
+) -> tuple[str, int]:
+    """Strip `door_options` `damageN` model swaps whose target `.vmdl` does not exist.
+
+    Source 1 door models (e.g. `doormainmetalsmall01.mdl`) embed `damage1..damage6` keys
+    pointing to `Props_Doors\\DoorMainMetalSmall01_DM02..DM07`. If those damaged-stage models
+    were not extracted, CS2 swaps an intact `prop_door_rotating` into a giant red ERROR on the
+    first bullet or nearby explosion.
+    """
+    if "door_options" not in vmdl_text:
+        return vmdl_text, 0
+
+    removed = 0
+
+    def _check_damage_line(match: re.Match[str]) -> str:
+        nonlocal removed
+        raw_ref = match.group(1).replace("\\", "/").strip().lstrip("/")
+        if not raw_ref:
+            return match.group(0)
+        low = raw_ref.lower()
+        if not low.startswith("models/"):
+            low = f"models/{low}"
+        if not low.endswith(".vmdl"):
+            low = f"{low}.vmdl"
+        if (addon_root / low).exists():
+            return match.group(0)
+        if cs2_index is not None and cs2_index.has_model(low):
+            return match.group(0)
+        removed += 1
+        return ""
+
+    out = re.sub(
+        r'^[ \t]*damage\d+\s*=\s*"([^"]+)"[ \t]*\r?\n?',
+        _check_damage_line,
+        vmdl_text,
+        flags=re.MULTILINE | re.IGNORECASE,
+    )
+    return out, removed
+
+
 def patch_vmdl_missing_materials(
     addon_content_root: Path,
     vmdl_rel_paths: list[str],
@@ -333,7 +377,10 @@ def patch_vmdl_missing_materials(
         text = vmdl_path.read_text(encoding="utf-8", errors="ignore")
         text, bg_fixed = _fix_unnamed_bodygroup_choices(text)
         text, idle_fixed = _fix_default_idle_anim(text)
-        if bg_fixed or idle_fixed:
+        text, door_dmg_fixed = _strip_missing_door_damage_models(
+            text, addon_root, cs2_index=cs2_index
+        )
+        if bg_fixed or idle_fixed or door_dmg_fixed:
             vmdl_path.write_text(text, encoding="utf-8")
 
         refs_path = vmdl_path.with_name(f"{vmdl_path.stem}_refs.txt")
