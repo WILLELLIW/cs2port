@@ -1728,6 +1728,57 @@ def test_ze_bridge_moving_platform_carrier_strict_ts_and_fallback(tmp_path: Path
     assert '"cs2port_hud_layout"' not in patched
 
 
+def test_skybox_occluder_extraction_and_kv2_injection(tmp_path: Path) -> None:
+    """Pure tools/toolsskybox brushes become CS2 toolsskybox_occluder CMapMeshes."""
+    from srctools import Vec
+    from srctools.vmf import VMF
+
+    from cs2port.emitters.vmap_patch import extract_vmf_skybox_boxes, inject_skybox_occluders_kv2
+
+    vmf = VMF()
+    sky_prism = vmf.make_prism(Vec(-5000, 6400, -1000), Vec(2000, 6479, 500), mat="TOOLS/TOOLSSKYBOX")
+    sky_prism.bottom.mat = "TOOLS/TOOLSNODRAW"
+    vmf.add_brush(sky_prism.solid)
+
+    mixed_prism = vmf.make_prism(Vec(0, 0, 0), Vec(100, 100, 100), mat="TOOLS/TOOLSSKYBOX")
+    mixed_prism.top.mat = "CONCRETE/FLOOR01"
+    vmf.add_brush(mixed_prism.solid)
+
+    vmf_path = tmp_path / "sample_sky.vmf"
+    with vmf_path.open("w", encoding="utf-8") as f:
+        vmf.export(f)
+
+    boxes = extract_vmf_skybox_boxes(vmf_path)
+    # Mixed concrete+skybox brush is skipped; pure skybox curtain is kept
+    assert len(boxes) == 1
+    (cx, cy, cz), (hx, hy, hz) = boxes[0]
+    assert abs(cx - (-1500.0)) < 1.0 and abs(cy - 6439.5) < 1.0 and abs(cz - (-250.0)) < 1.0
+    assert abs(hx - 3500.0) < 1.0 and abs(hy - 39.5) < 1.0 and abs(hz - 750.0) < 1.0
+
+    # Excluded 3D skybox region filters out matching brushes
+    assert (
+        extract_vmf_skybox_boxes(
+            vmf_path, exclude_bbox=((-5100.0, 6300.0, -1100.0), (2100.0, 6600.0, 600.0))
+        )
+        == []
+    )
+
+    env_kv2 = (
+        '"map_asset_references" "string_array"\n[\n]\n'
+        '"world" "CMapWorld"\n{\n\t"children" "element_array"\n\t[\n\t]\n}\n'
+    )
+    patched, n_occ = inject_skybox_occluders_kv2(env_kv2, boxes)
+    assert n_occ == 1
+    assert '"materials/tools/toolsskybox_occluder.vmat"' in patched
+    assert '"bakelighting" "bool" "0"' in patched
+    assert '"disableShadows" "int" "1"' in patched
+    assert '"physicsType" "string" "none"' in patched
+    # Idempotent on second call
+    patched2, n_occ2 = inject_skybox_occluders_kv2(patched, boxes)
+    assert n_occ2 == 0 and patched2 == patched
+
+
+
 
 
 

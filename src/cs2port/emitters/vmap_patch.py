@@ -145,6 +145,7 @@ class VmapPatchSummary(BaseModel):
     injected_global_probe: bool = False
     injected_probe_count: int = 0
     injected_lightmap_res_volumes: int = 0
+    injected_skybox_occluders: int = 0
     skybox_3d_injected: bool = False
 
 
@@ -666,13 +667,17 @@ def patch_lighting_kv2_text(
     return out
 
 
-def _build_toolslightmapres_mesh_kv2(
+def _build_box_mesh_kv2(
     *,
     node_id: int,
     origin: tuple[float, float, float],
     half_extents: tuple[float, float, float],
+    material: str,
+    bake_lighting: bool = True,
+    disable_shadows: bool = False,
+    physics_type: str = "default",
 ) -> str:
-    """Build a Valve-verified 6-face axis-aligned CMapMesh textured with toolslightmapres.vmat."""
+    """Build a Valve-verified 6-face axis-aligned CMapMesh textured with ``material``."""
     ox, oy, oz = origin
     hx, hy, hz = half_extents
     ref_hex = f"0x{uuid.uuid4().int & ((1 << 64) - 1):016x}"
@@ -783,7 +788,7 @@ def _build_toolslightmapres_mesh_kv2(
             _kv_arr(
                 "materials",
                 "string_array",
-                ["materials/tools/toolslightmapres.vmat"],
+                [material],
                 t5,
                 t6,
             ),
@@ -842,17 +847,17 @@ def _build_toolslightmapres_mesh_kv2(
         '\t\t\t\t"disableHeightDisplacement" "bool" "0"\n'
         '\t\t\t\t"fademindist" "float" "-1"\n'
         '\t\t\t\t"fademaxdist" "float" "0"\n'
-        '\t\t\t\t"bakelighting" "bool" "1"\n'
-        '\t\t\t\t"precomputelightprobes" "bool" "1"\n'
+        f'\t\t\t\t"bakelighting" "bool" "{"1" if bake_lighting else "0"}"\n'
+        f'\t\t\t\t"precomputelightprobes" "bool" "{"1" if bake_lighting else "0"}"\n'
         '\t\t\t\t"renderToCubemaps" "bool" "1"\n'
-        '\t\t\t\t"emissiveLightingEnabled" "bool" "1"\n'
+        f'\t\t\t\t"emissiveLightingEnabled" "bool" "{"1" if bake_lighting else "0"}"\n'
         '\t\t\t\t"emissiveLightingBoost" "float" "1"\n'
-        '\t\t\t\t"disableShadows" "int" "0"\n'
+        f'\t\t\t\t"disableShadows" "int" "{"1" if disable_shadows else "0"}"\n'
         '\t\t\t\t"lightingDummy" "bool" "0"\n'
         '\t\t\t\t"smoothingAngle" "float" "40"\n'
         '\t\t\t\t"tintColor" "color" "255 255 255 255"\n'
         '\t\t\t\t"renderAmt" "int" "255"\n'
-        '\t\t\t\t"physicsType" "string" "default"\n'
+        f'\t\t\t\t"physicsType" "string" "{physics_type}"\n'
         '\t\t\t\t"physicsGroup" "string" ""\n'
         '\t\t\t\t"physicsInteractsAs" "string" ""\n'
         '\t\t\t\t"physicsInteractsWith" "string" ""\n'
@@ -873,6 +878,122 @@ def _build_toolslightmapres_mesh_kv2(
         '\t\t\t\t"editorOnly" "bool" "0"\n'
         "\t\t\t}"
     )
+
+
+def _build_toolslightmapres_mesh_kv2(
+    *,
+    node_id: int,
+    origin: tuple[float, float, float],
+    half_extents: tuple[float, float, float],
+) -> str:
+    """Build a Valve-verified 6-face axis-aligned CMapMesh textured with toolslightmapres.vmat."""
+    return _build_box_mesh_kv2(
+        node_id=node_id,
+        origin=origin,
+        half_extents=half_extents,
+        material="materials/tools/toolslightmapres.vmat",
+        bake_lighting=True,
+        disable_shadows=False,
+        physics_type="default",
+    )
+
+
+def extract_vmf_skybox_boxes(
+    vmf_path: Path,
+    *,
+    exclude_bbox: tuple[tuple[float, float, float], tuple[float, float, float]] | None = None,
+) -> list[tuple[tuple[float, float, float], tuple[float, float, float]]]:
+    """Extract pure ``tools/toolsskybox`` world brush AABBs from a Source 1 VMF.
+
+    Valve's ``source1import_map_brushexclusionlist.txt`` strips every ``toolsskybox`` brush on
+    import. Restoring them with CS2's native ``materials/tools/toolsskybox_occluder.vmat``
+    (``sky_occluder.vfx``: non-solid, DoNotCastShadows, visblocker) keeps distant underground
+    rooms from bleeding through 3D skybox mountains.
+    """
+    if not vmf_path.exists():
+        return []
+    try:
+        from srctools import Keyvalues
+        from srctools.vmf import VMF
+
+        with vmf_path.open("r", encoding="utf-8", errors="ignore") as f:
+            vmf = VMF.parse(Keyvalues.parse(f, filename=str(vmf_path)))
+    except Exception:
+        return []
+
+    boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]] = []
+    for brush in vmf.brushes:
+        mats = [s.mat.replace("\\", "/").strip().lower() for s in brush.sides]
+        if not any("toolsskybox" in m for m in mats):
+            continue
+        if not all("toolsskybox" in m or "toolsnodraw" in m for m in mats):
+            continue
+        try:
+            mn, mx = brush.get_bbox()
+        except Exception:
+            continue
+        hx = 0.5 * (float(mx.x) - float(mn.x))
+        hy = 0.5 * (float(mx.y) - float(mn.y))
+        hz = 0.5 * (float(mx.z) - float(mn.z))
+        if hx < 0.5 or hy < 0.5 or hz < 0.5:
+            continue
+        cx = 0.5 * (float(mn.x) + float(mx.x))
+        cy = 0.5 * (float(mn.y) + float(mx.y))
+        cz = 0.5 * (float(mn.z) + float(mx.z))
+        if _point_in_exclude_bbox((cx, cy, cz), exclude_bbox, pad=32.0):
+            continue
+        boxes.append(((cx, cy, cz), (hx, hy, hz)))
+    return boxes
+
+
+def inject_skybox_occluders_kv2(
+    kv2_text: str,
+    skybox_boxes: list[tuple[tuple[float, float, float], tuple[float, float, float]]],
+) -> tuple[str, int]:
+    """Inject ``materials/tools/toolsskybox_occluder.vmat`` CMapMeshes into environment prefab."""
+    occ_mat = "materials/tools/toolsskybox_occluder.vmat"
+    if not skybox_boxes or occ_mat in kv2_text:
+        return kv2_text, 0
+
+    out = re.sub(
+        r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+        rf'\1\t\t"{occ_mat}",\n',
+        kv2_text,
+        count=1,
+    )
+    out = re.sub(rf'("{re.escape(occ_mat)}"),(\s*\])', r"\1\2", out)
+
+    existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
+    next_node_id = (max(existing_ids) + 1) if existing_ids else 12000
+    meshes = [
+        _build_box_mesh_kv2(
+            node_id=next_node_id + idx,
+            origin=org,
+            half_extents=he,
+            material=occ_mat,
+            bake_lighting=False,
+            disable_shadows=True,
+            physics_type="none",
+        )
+        for idx, (org, he) in enumerate(skybox_boxes)
+    ]
+
+    anchor = '"world" "CMapWorld"'
+    world_pos = out.find(anchor)
+    if world_pos == -1:
+        return kv2_text, 0
+    children_match = re.search(
+        r'("children"\s+"element_array"\s*\r?\n\s*\[\r?\n)',
+        out[world_pos:],
+    )
+    if not children_match:
+        return kv2_text, 0
+    insert_at = world_pos + children_match.end()
+    rest = out[insert_at:].lstrip()
+    is_empty_arr = rest.startswith("]")
+    joined = ",\n".join(meshes) + ("\n" if is_empty_arr else ",\n")
+    out = out[:insert_at] + joined + out[insert_at:]
+    return out, len(meshes)
 
 
 def _point_in_exclude_bbox(
@@ -3055,6 +3176,11 @@ def patch_imported_vmap_lighting_and_probes(
         env_text, n_surf = patch_surf_entities_kv2(env_text, is_surf_map=is_surf_map)
         env_text, n_flt = patch_dangling_filters_kv2(env_text, valid_targetnames)
         env_text, n_btn = patch_interactive_buttons_kv2(env_text)
+        n_sky_occ = 0
+        if raw_vmf is not None:
+            skybox_boxes = extract_vmf_skybox_boxes(raw_vmf, exclude_bbox=exclude_bbox)
+            if skybox_boxes:
+                env_text, n_sky_occ = inject_skybox_occluders_kv2(env_text, skybox_boxes)
         n_snd = 0
         if sound_map:
             env_text, n_snd, targets = patch_audio_entities_kv2(env_text, sound_map)
@@ -3072,6 +3198,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_surf > 0
             or n_flt > 0
             or n_btn > 0
+            or n_sky_occ > 0
             or n_snd > 0
             or n_io > 0
             or n_ze_io > 0
@@ -3086,6 +3213,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.fixed_surf_entities += n_surf
             summary.fixed_dangling_filters += n_flt
             summary.fixed_interactive_buttons += n_btn
+            summary.injected_skybox_occluders += n_sky_occ
             summary.converted_soundevents += n_snd
             summary.rewritten_sound_io += n_io
             summary.rewritten_ze_hud_io += n_ze_io
