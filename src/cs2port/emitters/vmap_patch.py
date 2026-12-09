@@ -135,6 +135,7 @@ class VmapPatchSummary(BaseModel):
     injected_weather_particles: int = 0
     generated_weather_vpcfs: list[str] = Field(default_factory=list)
     rain_map_params_injected: bool = False
+    fixed_dangling_filters: int = 0
     fixed_surf_entities: int = 0
     converted_soundevents: int = 0
     rewritten_sound_io: int = 0
@@ -1967,6 +1968,8 @@ def patch_ze_bridge_kv2(
         elif tgt_low in bridge.equip_key_by_target:
             if inp_low in {"use", "triggerforactivatedplayer", "triggerforallplayers"}:
                 script_input = bridge.equip_key_by_target[tgt_low]
+        elif inp_low == "command":
+            script_input = bridge.say_key_by_pair.get(f"{tgt_low}::{param}")
 
         if script_input is None:
             return blk
@@ -1980,6 +1983,42 @@ def patch_ze_bridge_kv2(
     if '"DmeConnectionData"' in out:
         out = re.sub(r'"DmeConnectionData"\s*\{[^}]*\}', _rewire_conn, out, flags=re.DOTALL)
     return out, injected, rewritten
+
+
+def patch_dangling_filters_kv2(
+    kv2_text: str,
+    valid_targetnames: set[str],
+) -> tuple[str, int]:
+    """Clear `filtername`/`damagefilter` properties referencing non-existent entities in KV2.
+
+    Source 1 treats an unresolved filter entity handle (`m_hFilter == NULL`) as pass-through,
+    whereas CS2 Source 2 fails closed and permanently blocks every trigger with a missing
+    `filtername` (common in GMod/CS:S->CS:GO ZE maps with leftover `filtername = human_only`).
+    """
+    if '"filtername"' not in kv2_text and '"damagefilter"' not in kv2_text:
+        return kv2_text, 0
+
+    valid_low = {t.strip().lower() for t in valid_targetnames if t and t.strip()}
+    fixed = 0
+
+    def _clear_dangling(match: re.Match[str]) -> str:
+        nonlocal fixed
+        prefix = match.group(1)
+        raw_val = match.group(2).strip()
+        if not raw_val or raw_val.startswith("!") or "*" in raw_val:
+            return match.group(0)
+        norm = raw_val.removeprefix("[PR#]").strip().lower()
+        if norm in valid_low:
+            return match.group(0)
+        fixed += 1
+        return f'{prefix}""'
+
+    patched = re.sub(
+        r'("(?:filtername|damagefilter)"\s+"string"\s+)"([^"]+)"',
+        _clear_dangling,
+        kv2_text,
+    )
+    return patched, fixed
 
 
 def patch_beam_entities_kv2(
@@ -2829,6 +2868,11 @@ def patch_imported_vmap_lighting_and_probes(
     )
     vmdl_idle_anims = discover_vmdl_default_idle_anims(addon_content_root)
     sound_map = sound_message_to_event or {}
+    valid_targetnames = {
+        n.targetname.strip().lower()
+        for n in ir.entities.nodes
+        if n.targetname and n.targetname.strip()
+    }
     is_surf_map = ir.meta.map_archetype == "surf_kz"
     precipitations = extract_vmf_precipitations(raw_vmf) if raw_vmf is not None else []
     if precipitations:
@@ -2901,6 +2945,7 @@ def patch_imported_vmap_lighting_and_probes(
             enhance_rain_volume=(profile.mode in {"dark_rain", "overcast"}),
         )
         env_text, n_surf = patch_surf_entities_kv2(env_text, is_surf_map=is_surf_map)
+        env_text, n_flt = patch_dangling_filters_kv2(env_text, valid_targetnames)
         n_snd = 0
         if sound_map:
             env_text, n_snd, targets = patch_audio_entities_kv2(env_text, sound_map)
@@ -2916,6 +2961,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_parts > 0
             or n_weather > 0
             or n_surf > 0
+            or n_flt > 0
             or n_snd > 0
             or n_io > 0
             or n_ze_io > 0
@@ -2928,6 +2974,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.remapped_particles += n_parts
             summary.injected_weather_particles += n_weather
             summary.fixed_surf_entities += n_surf
+            summary.fixed_dangling_filters += n_flt
             summary.converted_soundevents += n_snd
             summary.rewritten_sound_io += n_io
             summary.rewritten_ze_hud_io += n_ze_io
@@ -2941,6 +2988,7 @@ def patch_imported_vmap_lighting_and_probes(
         gp_text, n_gp_beams = patch_beam_entities_kv2(gp_text)
         gp_text, n_gp_parts = patch_particle_entities_kv2(gp_text, cs2_index=cs2_index)
         gp_text, n_gp_surf = patch_surf_entities_kv2(gp_text, is_surf_map=is_surf_map)
+        gp_text, n_gp_flt = patch_dangling_filters_kv2(gp_text, valid_targetnames)
         n_gp_snd = 0
         if sound_map:
             gp_text, n_gp_snd, targets = patch_audio_entities_kv2(gp_text, sound_map)
@@ -2956,6 +3004,7 @@ def patch_imported_vmap_lighting_and_probes(
             or n_gp_beams > 0
             or n_gp_parts > 0
             or n_gp_surf > 0
+            or n_gp_flt > 0
             or n_gp_snd > 0
             or n_gp_io > 0
             or n_ze_ent > 0
@@ -2966,6 +3015,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.fixed_beam_entities += n_gp_beams
             summary.remapped_particles += n_gp_parts
             summary.fixed_surf_entities += n_gp_surf
+            summary.fixed_dangling_filters += n_gp_flt
             summary.converted_soundevents += n_gp_snd
             summary.rewritten_sound_io += n_gp_io
             summary.injected_ze_bridge_entities += n_ze_ent

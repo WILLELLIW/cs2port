@@ -1390,6 +1390,120 @@ def test_dark_rain_atmosphere_fog_precipitation_and_skybox_shell(tmp_path: Path)
     assert mp_again is False
 
 
+def test_dangling_filtername_sanitizer_and_say_hud_bridge(tmp_path: Path) -> None:
+    """Dangling Source 1 filternames are cleared and point_servercommand `say` bridges to HUD."""
+    from cs2port.emitters.vmap_patch import patch_dangling_filters_kv2, patch_ze_bridge_kv2
+    from cs2port.emitters.ze_bridge import export_ze_bridge
+
+    raw_vmf = tmp_path / "filter_test.vmf"
+    raw_vmf.write_text(
+        """versioninfo { "editorversion" "400" }
+world
+{
+    "id" "1"
+    "classname" "worldspawn"
+    "skyname" "italy"
+}
+entity
+{
+    "id" "2"
+    "classname" "filter_activator_team"
+    "targetname" "ct"
+    "filterteam" "3"
+    "Negated" "Allow entities that match criteria"
+    "origin" "0 0 0"
+}
+entity
+{
+    "id" "3"
+    "classname" "point_servercommand"
+    "targetname" "text_command"
+    "origin" "0 0 0"
+}
+entity
+{
+    "id" "4"
+    "classname" "trigger_once"
+    "filtername" "human_only"
+    "spawnflags" "1"
+    "origin" "-1041 -4474 -27"
+    connections
+    {
+        "OnStartTouch" "text_command,Command,say The door will open in 40 seconds,0,1"
+    }
+}
+entity
+{
+    "id" "5"
+    "classname" "trigger_once"
+    "filtername" "ct"
+    "spawnflags" "1"
+    "origin" "0 0 0"
+}
+""",
+        encoding="utf-8",
+    )
+
+    ir = ingest_source1_map(raw_vmf)
+
+    clean_vmf = tmp_path / "filter_test_clean.vmf"
+    rw = rewrite_vmf_for_cs2(raw_vmf, clean_vmf, ir)
+    assert rw.dangling_filters_cleared == 1
+    clean_text = clean_vmf.read_text(encoding="utf-8")
+    assert '"filtername" "human_only"' not in clean_text
+    assert '"filtername" "ct"' in clean_text
+
+    # KV2 sanitizer also catches dangling filtername / damagefilter while keeping valid & special refs
+    kv2_sample = (
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "trigger_once"\n'
+        '\t"filtername" "string" "human_only"\n'
+        '\t"damagefilter" "string" "missing_dmg"\n'
+        '}\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "trigger_once"\n'
+        '\t"filtername" "string" "ct"\n'
+        '\t"damagefilter" "string" "!activator"\n'
+        '}\n'
+    )
+    kv2_fixed, n_flt = patch_dangling_filters_kv2(kv2_sample, {"ct"})
+    assert n_flt == 2
+    assert '"filtername" "string" "human_only"' not in kv2_fixed
+    assert '"damagefilter" "string" "missing_dmg"' not in kv2_fixed
+    assert '"filtername" "string" "ct"' in kv2_fixed
+    assert '"damagefilter" "string" "!activator"' in kv2_fixed
+
+    # point_servercommand `say ...` bridges to cs2port_ze_script + CustomHudLayout
+    addon_dir = tmp_path / "addon_ze"
+    bridge = export_ze_bridge(ir, addon_dir)
+    assert bridge.enabled is True
+    assert len(bridge.say_actions) == 1
+    assert bridge.say_actions[0].message == "The door will open in 40 seconds"
+    assert bridge.hud_xml_rel is not None
+    assert bridge.bridge_js_rel is not None
+    ts_src = (addon_dir / bridge.bridge_ts_rel).read_text(encoding="utf-8")  # type: ignore[operator]
+    assert '[PR#]${HUD_LAYOUT_NAME}' in ts_src
+    assert 'Entities.FindByClass("custom_hud_layout")' in ts_src
+    assert "The door will open in 40 seconds" in ts_src
+
+    gp_kv2 = (
+        '"world" "CMapWorld"\n{\n\t"children" "element_array" \n\t[\n\t]\n}\n'
+        '"DmeConnectionData"\n{\n'
+        '\t"outputName" "string" "OnStartTouch"\n'
+        '\t"targetName" "string" "text_command"\n'
+        '\t"inputName" "string" "Command"\n'
+        '\t"overrideParam" "string" "say The door will open in 40 seconds"\n'
+        '}\n'
+    )
+    gp_patched, n_ent, n_io = patch_ze_bridge_kv2(gp_kv2, bridge, inject_entities=True)
+    assert n_ent == 2
+    assert n_io == 1
+    assert '"targetName" "string" "cs2port_ze_script"' in gp_patched
+    assert '"inputName" "string" "RunScriptInput"' in gp_patched
+    assert '"overrideParam" "string" "say_0"' in gp_patched
+
+
+
 
 
 

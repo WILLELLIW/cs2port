@@ -25,6 +25,7 @@ class VmfRewriteSummary(BaseModel):
     indoor_lights_boosted: int = 0
     props_solid_fixed: int = 0
     breakable_lightmaps_fixed: int = 0
+    dangling_filters_cleared: int = 0
     injected_light_env: bool = False
     injected_cubemaps: int = 0
 
@@ -171,6 +172,12 @@ def rewrite_vmf_for_cs2(
                 summary.brush_sides_remapped += 1
 
     # 2. Rewrite entities (brush entities, props, overlays, excluded classes)
+    surviving_targetnames: set[str] = {
+        str(e.get("targetname", "")).strip().lower()
+        for e in vmf.entities
+        if str(e.get("classname", "")).lower() not in remove_classes
+        and str(e.get("targetname", "")).strip()
+    }
     to_remove: list[Entity] = []
     has_light_env = False
     has_cubemap = False
@@ -231,6 +238,22 @@ def rewrite_vmf_for_cs2(
                 ent["Negated"] = "1"
             elif "allow" in neg_raw:
                 ent["Negated"] = "0"
+
+        # Clear dangling filtername / damagefilter references to non-existent entities:
+        # Source 1 treats NULL filter handles as pass-through, whereas CS2 fails closed
+        # and silently disables every trigger referencing a missing filter (e.g. `human_only`).
+        for filter_key in ("filtername", "damagefilter"):
+            if filter_key not in ent:
+                continue
+            raw_fn = str(ent[filter_key]).strip()
+            if (
+                raw_fn
+                and not raw_fn.startswith("!")
+                and "*" not in raw_fn
+                and raw_fn.lower() not in surviving_targetnames
+            ):
+                ent[filter_key] = ""
+                summary.dangling_filters_cleared += 1
 
         # Sanitize malformed float typos on game_text (e.g. ".43.5" -> "0.435")
         if cls == "game_text":
