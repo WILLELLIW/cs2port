@@ -569,6 +569,9 @@ def render_vmat_text(
         lines.append('\tF_ALPHA_TEST "1"')
     elif mat.translucent:
         lines.append('\tF_TRANSLUCENT "1"')
+        # Match Valve CS2 glass/translucent convention so skylights & windows let
+        # VRAD3 direct sun/sky rays pass instead of casting opaque shadows.
+        lines.append('\tF_DO_NOT_CAST_SHADOWS "1"')
     if emit_self_illum:
         lines.append('\tF_SELF_ILLUM "1"')
 
@@ -607,11 +610,19 @@ def render_vmat_text(
             lines.append('\tg_flAlphaTestReference "0.500"')
     if emit_self_illum:
         si_mask = self_illum_tex or color
+        low_path = mat.path.lower()
+        is_light_panel = (
+            low_path.startswith("materials/lights/")
+            or (mat.shader or "").strip().lower() == "unlitgeneric"
+        )
+        si_brightness = "3.000" if is_light_panel else "1.000"
         lines.extend(
             [
                 "",
                 "\t//---- Self Illum ----",
-                '\tg_flSelfIllumScale "1.500"',
+                '\tg_flSelfIllumAlbedoFactor "1.000"',
+                f'\tg_flSelfIllumBrightness "{si_brightness}"',
+                '\tg_flSelfIllumScale "1.000"',
                 f'\tTextureSelfIllumMask "{si_mask}"',
             ]
         )

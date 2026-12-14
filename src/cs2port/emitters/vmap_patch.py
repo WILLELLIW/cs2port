@@ -539,6 +539,9 @@ def patch_lighting_kv2_text(
             m_scol = re.search(r'"skycolor"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
             if m_scol and max(int(m_scol.group(1)), int(m_scol.group(2)), int(m_scol.group(3))) < 130:
                 block = _upsert_kv2_string_prop(block, "skycolor", "155 170 190")
+            m_sab = re.search(r'"skyambientbounce"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if not m_sab or max(int(m_sab.group(1)), int(m_sab.group(2)), int(m_sab.group(3))) == 0:
+                block = _upsert_kv2_string_prop(block, "skyambientbounce", "90 100 115")
             min_pitch = 34.0
         else:
             if cur_br < 1.0:
@@ -567,6 +570,9 @@ def patch_lighting_kv2_text(
                     '"skycolor" "string" "165 185 210"',
                     block,
                 )
+            m_sab = re.search(r'"skyambientbounce"\s+"string"\s+"(\d+)\s+(\d+)\s+(\d+)"', block)
+            if not m_sab or max(int(m_sab.group(1)), int(m_sab.group(2)), int(m_sab.group(3))) == 0:
+                block = _upsert_kv2_string_prop(block, "skyambientbounce", "110 120 135")
             min_pitch = 38.0
 
         def _lift_pitch(ang_match: re.Match[str]) -> str:
@@ -1248,6 +1254,7 @@ def _compute_probe_clusters(
        room strictly overrides it.
     """
     weighted_pts: list[tuple[int, tuple[float, float, float]]] = []
+    fallback_pts: list[tuple[int, tuple[float, float, float]]] = []
     for n in ir.entities.nodes:
         if n.origin is None:
             continue
@@ -1270,8 +1277,15 @@ def _compute_probe_clusters(
         }:
             # Chest/eye height inside playable floor
             weighted_pts.append((1, (x, y, z + 48.0)))
-        else:
+        elif cls.startswith(("prop_", "weapon_", "item_", "hostage_", "info_")):
             weighted_pts.append((2, (x, y, z + 16.0)))
+        else:
+            # Skip fail-pit triggers (e.g. jail_teleport), logic_*, func_* brush centers when
+            # real playable/lighting anchors exist so VRAD3 doesn't bake unlit void LPVs -> NaN.
+            fallback_pts.append((2, (x, y, z + 16.0)))
+
+    if not weighted_pts:
+        weighted_pts = fallback_pts
 
     if not weighted_pts:
         if ir.meta.world_bounds is not None:
@@ -3305,9 +3319,11 @@ def patch_imported_vmap_lighting_and_probes(
             atmosphere_mode=profile.mode,
             fog_spec=profile.fog,
         )
-        patched, n_lm_vols = inject_lightmap_res_volumes_kv2(
-            patched, ir, exclude_bbox=exclude_bbox
-        )
+        n_lm_vols = 0
+        if not is_surf_map:
+            patched, n_lm_vols = inject_lightmap_res_volumes_kv2(
+                patched, ir, exclude_bbox=exclude_bbox
+            )
         lighting_vmap.write_text(patched, encoding="utf-8")
         tmp_kv2.unlink(missing_ok=True)
         summary.patched_lighting_prefab = True

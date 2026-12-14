@@ -681,6 +681,18 @@ def extract_s1_vpk_assets(
                 and ('"csgo_complex.vfx"' in existing_txt or "F_ADDITIVE_BLEND" in existing_txt)
             )
             or (
+                mat.translucent
+                and not mat.alpha_test
+                and '"csgo_complex.vfx"' in existing_txt
+                and "F_DO_NOT_CAST_SHADOWS" not in existing_txt
+            )
+            or (
+                mat.self_illum
+                and '"csgo_complex.vfx"' in existing_txt
+                and 'F_SELF_ILLUM "1"' in existing_txt
+                and "g_flSelfIllumBrightness" not in existing_txt
+            )
+            or (
                 mat.is_water
                 and (
                     '"csgo_water.vfx"' not in existing_txt

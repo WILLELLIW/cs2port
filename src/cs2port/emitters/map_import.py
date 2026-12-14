@@ -293,7 +293,7 @@ def compile_vmap(
                 "-lightmapMaxResolution",
                 "2048",
                 "-lightmapVRadQuality",
-                "0",
+                "1",
             ]
         )
     elif preset == "full":

@@ -1965,6 +1965,104 @@ def test_ambustion_gibs_propdata_alt_skin_beams_and_prop_physics(tmp_path: Path)
     assert use_vis_forced
 
 
+def test_translucent_glass_emissive_oidn_skybounce_and_lpv_anchors() -> None:
+    """Verify translucent glass no-shadow, emissive EV, skybounce, and LPV anchor filtering."""
+    from cs2port.emitters.materials import render_vmat_text
+    from cs2port.emitters.vmap_patch import _compute_probe_clusters, patch_lighting_kv2_text
+    from cs2port.ir.models import EntityGraphIR, EntityNode, MapMeta, MapProjectIR, MaterialIR
+
+    # 1. Translucent glass gets F_DO_NOT_CAST_SHADOWS "1"; alpha_test fences do NOT
+    glass_vmat = render_vmat_text(
+        MaterialIR(path="materials/glass/glasswindow001a.vmt", translucent=True),
+        color_tex="materials/glass/glasswindow001a.png",
+        normal_tex=None,
+        rough_tex=None,
+        trans_tex="materials/glass/glasswindow001a_cs2port_trans.png",
+    )
+    assert 'F_TRANSLUCENT "1"' in glass_vmat
+    assert 'F_DO_NOT_CAST_SHADOWS "1"' in glass_vmat
+
+    fence_vmat = render_vmat_text(
+        MaterialIR(path="materials/metal/fence01.vmt", alpha_test=True),
+        color_tex="materials/metal/fence01.png",
+        normal_tex=None,
+        rough_tex=None,
+        trans_tex="materials/metal/fence01_cs2port_trans.png",
+    )
+    assert 'F_ALPHA_TEST "1"' in fence_vmat
+    assert "F_DO_NOT_CAST_SHADOWS" not in fence_vmat
+
+    # 2. Light panels emit Valve EV brightness (3.000); regular props emit modest (1.000)
+    light_vmat = render_vmat_text(
+        MaterialIR(path="materials/lights/white001.vmt", shader="UnlitGeneric", self_illum=True),
+        color_tex="materials/lights/white001.png",
+        normal_tex=None,
+        rough_tex=None,
+        self_illum_tex="materials/lights/white001.png",
+        allow_self_illum=True,
+    )
+    assert 'g_flSelfIllumAlbedoFactor "1.000"' in light_vmat
+    assert 'g_flSelfIllumBrightness "3.000"' in light_vmat
+
+    prop_vmat = render_vmat_text(
+        MaterialIR(path="materials/models/props/panel.vmt", shader="VertexLitGeneric", self_illum=True),
+        color_tex="materials/models/props/panel.png",
+        normal_tex=None,
+        rough_tex=None,
+        self_illum_tex="materials/models/props/panel_cs2port_selfillum.png",
+        allow_self_illum=True,
+    )
+    assert 'g_flSelfIllumBrightness "1.000"' in prop_vmat
+
+    # 3. Daylight/overcast lighting patch populates zero skyambientbounce
+    light_kv2 = (
+        '"map_asset_references" "string_array"\n[\n]\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "env_sky"\n'
+        '\t"targetname" "string" "default_sky"\n'
+        '\t"skyname" "string" ""\n'
+        '\t"brightnessscale" "string" "1.0"\n'
+        '\t"StartDisabled" "string" "0"\n'
+        '}\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "light_environment"\n'
+        '\t"brightness" "string" "3.1"\n'
+        '\t"skyintensity" "string" "1.6"\n'
+        '\t"color" "string" "254 210 152"\n'
+        '\t"skycolor" "string" "151 135 180"\n'
+        '\t"skyambientbounce" "string" "0 0 0"\n'
+        '\t"directlight" "string" "1"\n'
+        '\t"indirectlight" "string" "1"\n'
+        '\t"rendertocubemaps" "string" "1"\n'
+        '}\n'
+    )
+    patched_day = patch_lighting_kv2_text(
+        light_kv2, sky_vmat="materials/skybox/sky_de_dust2.vmat", atmosphere_mode="daylight"
+    )
+    assert '"skyambientbounce" "string" "110 120 135"' in patched_day
+    patched_ov = patch_lighting_kv2_text(
+        light_kv2, sky_vmat="materials/skybox/sky_de_dust2.vmat", atmosphere_mode="overcast"
+    )
+    assert '"skyambientbounce" "string" "90 100 115"' in patched_ov
+
+    # 4. LPV cluster builder skips trigger_teleport fail-pits when real playable anchors exist
+    ir = MapProjectIR(
+        meta=MapMeta(source_path="surf.bsp", source_format="bsp", map_name="surf_test"),
+        entities=EntityGraphIR(
+            nodes=[
+                EntityNode(index=1, classname="info_player_terrorist", origin=(-14000.0, 0.0, 12800.0)),
+                EntityNode(index=2, classname="trigger_teleport", origin=(-4096.0, 1296.0, -8160.0)),
+                EntityNode(index=3, classname="trigger_teleport", origin=(-4096.0, -1296.0, -8160.0)),
+            ],
+            connections=[],
+        ),
+    )
+    clusters = _compute_probe_clusters(ir, include_outdoor_fallback=False)
+    assert len(clusters) == 1
+    assert abs(clusters[0][0][0] - (-14000.0)) < 1.0
+
+
+
 
 
 
