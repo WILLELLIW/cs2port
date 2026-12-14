@@ -935,7 +935,18 @@ def extract_vmf_skybox_boxes(
             continue
         if not all("toolsskybox" in m or "toolsnodraw" in m for m in mats):
             continue
+        # Only convert strictly axis-aligned 6-face rectangular brushes into AABB boxes.
+        # Sloped/angled skybox roofs or corner walls (common on multi-elevation surf/KZ tracks)
+        # bloat into giant 3D AABB cubes whose unused corners cut across playable ramps and
+        # hide geometry behind blank sky_occluder.vfx walls until the player passes through.
+        if len(brush.sides) != 6:
+            continue
         try:
+            if any(
+                max(abs(float(n.x)), abs(float(n.y)), abs(float(n.z))) < 0.999
+                for n in (s.normal() for s in brush.sides)
+            ):
+                continue
             mn, mx = brush.get_bbox()
         except Exception:
             continue

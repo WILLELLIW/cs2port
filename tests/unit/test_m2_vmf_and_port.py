@@ -1744,6 +1744,15 @@ def test_skybox_occluder_extraction_and_kv2_injection(tmp_path: Path) -> None:
     sky_roof = vmf.make_prism(Vec(-5000, 6479, 500), Vec(2000, 12000, 564), mat="TOOLS/TOOLSSKYBOX")
     vmf.add_brush(sky_roof.solid)
 
+    # Sloped/diagonal skybox roof (e.g. surf ramp ceiling) MUST be skipped so its AABB does not
+    # bloat into a giant 3D sky_occluder cube swallowing the playable ramp below it.
+    sloped_sky = vmf.make_prism(Vec(-11264, -1664, 15000), Vec(-5120, 1664, 15064), mat="TOOLS/TOOLSSKYBOX")
+    for side in (sloped_sky.top, sloped_sky.bottom):
+        side.planes = [
+            Vec(p.x, p.y, p.z - (3600.0 if p.x > -8000 else 0.0)) for p in side.planes
+        ]
+    vmf.add_brush(sloped_sky.solid)
+
     mixed_prism = vmf.make_prism(Vec(0, 0, 0), Vec(100, 100, 100), mat="TOOLS/TOOLSSKYBOX")
     mixed_prism.top.mat = "CONCRETE/FLOOR01"
     vmf.add_brush(mixed_prism.solid)
