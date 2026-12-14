@@ -4,6 +4,7 @@ from cs2port.emitters.compiler import CompileResult, compile_resources
 from cs2port.emitters.map_import import (
     MapImportResult,
     compile_vmap,
+    decide_compile_vis,
     import_vmf_to_vmap,
     write_addon_info,
     write_tour_config,
@@ -65,6 +66,7 @@ __all__ = [
     "ZeBridgeSummary",
     "compile_resources",
     "compile_vmap",
+    "decide_compile_vis",
     "emit_weather_particles",
     "export_map_assets_and_materials",
     "export_sounds_and_soundevents",

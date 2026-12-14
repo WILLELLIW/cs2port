@@ -130,6 +130,7 @@ class VmapPatchSummary(BaseModel):
     patched_environment_lights: bool = False
     fixed_env_lights: int = 0
     fixed_prop_dynamic_anims: int = 0
+    upgraded_prop_physics: int = 0
     fixed_beam_entities: int = 0
     remapped_particles: int = 0
     injected_weather_particles: int = 0
@@ -936,6 +937,12 @@ def extract_vmf_skybox_boxes(
         hy = 0.5 * (float(mx.y) - float(mn.y))
         hz = 0.5 * (float(mx.z) - float(mn.z))
         if hx < 0.5 or hy < 0.5 or hz < 0.5:
+            continue
+        # Skip horizontal skybox ceiling/floor slabs (Source 1 VBSP leak-sealing caps):
+        # capping outdoor areas with visblocker roofs blocks Source 2 VIS3 outside flood-fill
+        # and explodes cluster counts / compile RAM; keep vertical horizon curtains only
+        # (matching Valve's official `de_cbble` toolsskybox_occluder usage).
+        if hz < min(hx, hy) and max(hx, hy) > 128.0:
             continue
         cx = 0.5 * (float(mn.x) + float(mx.x))
         cy = 0.5 * (float(mn.y) + float(mx.y))
@@ -2250,16 +2257,81 @@ def patch_interactive_buttons_kv2(kv2_text: str) -> tuple[str, int]:
     return out, fixed
 
 
+def patch_prop_physics_kv2(
+    kv2_text: str,
+    *,
+    addon_content_root: Path | None = None,
+    cs2_index: Cs2AssetIndex | None = None,
+) -> tuple[str, int]:
+    """Upgrade `prop_physics` to `prop_physics_override` when its `.vmdl` lacks `prop_data`.
+
+    CS2 deletes `prop_physics` entities at map spawn if their `.vmdl` has no `prop_data` block
+    (e.g. Valve CS2 native `nuke_chair.vmdl`, `fire_extinguisher.vmdl`, `crate_extrasmall.vmdl`,
+    or extracted Source 1 models without `$keyvalues { prop_data }`).
+    """
+    if '"prop_physics"' not in kv2_text and '"prop_physics_multiplayer"' not in kv2_text:
+        return kv2_text, 0
+
+    local_cache: dict[str, bool] = {}
+
+    def _model_has_prop_data(model_rel: str) -> bool:
+        norm = model_rel.replace("\\", "/").strip().lower()
+        if norm.endswith("_c"):
+            norm = norm[:-2]
+        if not norm.endswith(".vmdl"):
+            return True
+        if norm in local_cache:
+            return local_cache[norm]
+        if addon_content_root is not None:
+            local_p = addon_content_root / norm
+            if local_p.exists():
+                has_pd = '"prop_data"' in local_p.read_text(encoding="utf-8", errors="ignore")
+                local_cache[norm] = has_pd
+                return has_pd
+        if cs2_index is not None:
+            has_pd = cs2_index.model_has_prop_data(norm)
+            local_cache[norm] = has_pd
+            return has_pd
+        local_cache[norm] = True
+        return True
+
+    upgraded = 0
+
+    def _fix_phys(match: re.Match[str]) -> str:
+        nonlocal upgraded
+        props = match.group(0)
+        m_mdl = re.search(r'"model"\s+"string"\s+"([^"]*)"', props)
+        if not m_mdl:
+            return props
+        mdl = m_mdl.group(1).strip()
+        if not mdl or _model_has_prop_data(mdl):
+            return props
+        upgraded += 1
+        return _set_kv2_string_prop(props, "classname", "prop_physics_override")
+
+    out = re.sub(
+        r'"entity_properties"\s+"EditGameClassProps"\s*\{[^}]*'
+        r'"classname"\s+"string"\s+"(?:prop_physics|prop_physics_multiplayer)"[^}]*\}',
+        _fix_phys,
+        kv2_text,
+        flags=re.DOTALL,
+    )
+    return out, upgraded
+
+
 def patch_beam_entities_kv2(
     kv2_text: str,
     *,
     prefab_prefix: str = "[PR#]",
+    addon_content_root: Path | None = None,
+    cs2_index: Cs2AssetIndex | None = None,
 ) -> tuple[str, int]:
     """Guard env_beam/env_laser against CS2 server.dll CBeam::SetStartPos NULL-parent crash.
 
     In CS2 Source 2 server.dll, CBeam::SetStartPos/SetEndPos infinitely recurse/loop when
     GetMoveParent() == nullptr (0xC00000FD stack overflow on unparented env_beam/env_laser).
-    Also fixes missing prefab `[PR#]` prefixes that source1import omits on legacy beam target keys.
+    Also fixes missing prefab `[PR#]` prefixes and remaps legacy/missing beam textures
+    (`sprites/lgtning.vmt`, `sprites/laserbeam.vmat`) to verified native CS2 beam `.vmat`s.
     """
     if '"env_beam"' not in kv2_text and '"env_laser"' not in kv2_text:
         return kv2_text, 0
@@ -2268,12 +2340,24 @@ def patch_beam_entities_kv2(
     need_anchor = False
     anchor_name = "cs2port_beam_anchor"
     prefixed_anchor = f"{prefab_prefix}{anchor_name}"
+    added_refs: list[str] = []
+    removed_refs: list[str] = []
 
     def _prefix_ref(val: str) -> str:
         s = val.strip()
         if not s or not prefab_prefix or s.startswith((prefab_prefix, "!")):
             return s
         return f"{prefab_prefix}{s}"
+
+    def _beam_vmat_exists(vmat_rel: str) -> bool:
+        low = vmat_rel.replace("\\", "/").strip().lower()
+        if not low.startswith("materials/") or not low.endswith(".vmat"):
+            return False
+        if addon_content_root is not None and (addon_content_root / low).exists():
+            return True
+        if cs2_index is not None:
+            return cs2_index.has_material(low)
+        return not low.startswith("materials/sprites/")
 
     def _fix_beam(match: re.Match[str]) -> str:
         nonlocal fixed, need_anchor
@@ -2299,9 +2383,23 @@ def patch_beam_entities_kv2(
 
         m_tex = re.search(r'"texture"\s+"string"\s+"([^"]*)"', new_props)
         if m_tex:
-            tex_low = m_tex.group(1).strip().lower()
-            if tex_low.endswith((".vmt", ".spr")):
-                new_props = _set_kv2_string_prop(new_props, "texture", "materials/cable/cable.vmat")
+            cur_tex = m_tex.group(1).strip()
+            tex_low = cur_tex.replace("\\", "/").lower()
+            if cur_tex and (
+                tex_low.endswith((".vmt", ".spr"))
+                or not tex_low.startswith("materials/")
+                or not _beam_vmat_exists(tex_low)
+            ):
+                target_mat = (
+                    "materials/cable/lightning.vmat"
+                    if ("lgtning" in tex_low or "lightning" in tex_low)
+                    else "materials/cable/cable.vmat"
+                )
+                new_props = _set_kv2_string_prop(new_props, "texture", target_mat)
+                if target_mat not in added_refs:
+                    added_refs.append(target_mat)
+                if cur_tex not in removed_refs:
+                    removed_refs.append(cur_tex)
 
         if new_props != props:
             fixed += 1
@@ -2314,6 +2412,23 @@ def patch_beam_entities_kv2(
         kv2_text,
         flags=re.DOTALL,
     )
+
+    for old_ref in removed_refs:
+        out = re.sub(
+            rf'^\s*"{re.escape(old_ref)}",?\r?\n',
+            "",
+            out,
+            flags=re.MULTILINE | re.IGNORECASE,
+        )
+    for ref in added_refs:
+        if ref not in out:
+            out = re.sub(
+                r'("map_asset_references"\s+"string_array"\s*\r?\n\s*\[\r?\n)',
+                rf'\1\t\t"{ref}",\n',
+                out,
+                count=1,
+            )
+            out = re.sub(rf'("{re.escape(ref)}"),(\s*\])', r"\1\2", out)
 
     if need_anchor and f'"{anchor_name}"' not in out:
         existing_ids = [int(x) for x in re.findall(r'"nodeID"\s+"int"\s+"(\d+)"', out)]
@@ -2434,6 +2549,11 @@ _MISSING_CS2_SPRITE_VTEX_FALLBACKS: dict[str, str] = {
     "materials/sprites/light_glow03_add.vtex": "materials/sprites/light_glow03.vtex",
     "materials/sprites/glow02.vtex": "materials/sprites/glow01.vtex",
     "materials/sprites/glow05.vtex": "materials/sprites/glow04.vtex",
+    "materials/sprites/glow08.vtex": "materials/sprites/glow07.vtex",
+    "materials/sprites/physcannon_blueflare1.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/blueflare1.vtex": "materials/sprites/light_glow02.vtex",
+    "materials/sprites/redglow1.vtex": "materials/sprites/glow01.vtex",
+    "materials/sprites/orangeglow1.vtex": "materials/sprites/glow01.vtex",
 }
 
 
@@ -3224,7 +3344,12 @@ def patch_imported_vmap_lighting_and_probes(
         if fix_indoor_lights:
             env_text, n_fixed = patch_environment_lights_kv2(env_text, s1_lights=s1_lights)
         env_text, n_props = patch_prop_dynamic_anims_kv2(env_text, vmdl_idle_anims)
-        env_text, n_beams = patch_beam_entities_kv2(env_text)
+        env_text, n_phys = patch_prop_physics_kv2(
+            env_text, addon_content_root=addon_content_root, cs2_index=cs2_index
+        )
+        env_text, n_beams = patch_beam_entities_kv2(
+            env_text, addon_content_root=addon_content_root, cs2_index=cs2_index
+        )
         env_text, n_parts = patch_particle_entities_kv2(env_text, cs2_index=cs2_index)
         env_text, n_weather = inject_precipitation_particles_kv2(
             env_text,
@@ -3252,6 +3377,7 @@ def patch_imported_vmap_lighting_and_probes(
         if (
             n_fixed > 0
             or n_props > 0
+            or n_phys > 0
             or n_beams > 0
             or n_parts > 0
             or n_weather > 0
@@ -3267,6 +3393,7 @@ def patch_imported_vmap_lighting_and_probes(
             summary.patched_environment_lights = n_fixed > 0
             summary.fixed_env_lights = n_fixed
             summary.fixed_prop_dynamic_anims += n_props
+            summary.upgraded_prop_physics += n_phys
             summary.fixed_beam_entities += n_beams
             summary.remapped_particles += n_parts
             summary.injected_weather_particles += n_weather
@@ -3284,7 +3411,12 @@ def patch_imported_vmap_lighting_and_probes(
         _convert_vmap_to_kv2(dmxconvert_exe, gameplay_vmap, tmp_kv2)
         gp_text = tmp_kv2.read_text(encoding="utf-8", errors="ignore")
         gp_text, n_gp_props = patch_prop_dynamic_anims_kv2(gp_text, vmdl_idle_anims)
-        gp_text, n_gp_beams = patch_beam_entities_kv2(gp_text)
+        gp_text, n_gp_phys = patch_prop_physics_kv2(
+            gp_text, addon_content_root=addon_content_root, cs2_index=cs2_index
+        )
+        gp_text, n_gp_beams = patch_beam_entities_kv2(
+            gp_text, addon_content_root=addon_content_root, cs2_index=cs2_index
+        )
         gp_text, n_gp_parts = patch_particle_entities_kv2(gp_text, cs2_index=cs2_index)
         gp_text, n_gp_surf = patch_surf_entities_kv2(gp_text, is_surf_map=is_surf_map)
         gp_text, n_gp_flt = patch_dangling_filters_kv2(gp_text, valid_targetnames)
@@ -3301,6 +3433,7 @@ def patch_imported_vmap_lighting_and_probes(
             )
         if (
             n_gp_props > 0
+            or n_gp_phys > 0
             or n_gp_beams > 0
             or n_gp_parts > 0
             or n_gp_surf > 0
@@ -3313,6 +3446,7 @@ def patch_imported_vmap_lighting_and_probes(
         ):
             gameplay_vmap.write_text(gp_text, encoding="utf-8")
             summary.fixed_prop_dynamic_anims += n_gp_props
+            summary.upgraded_prop_physics += n_gp_phys
             summary.fixed_beam_entities += n_gp_beams
             summary.remapped_particles += n_gp_parts
             summary.fixed_surf_entities += n_gp_surf

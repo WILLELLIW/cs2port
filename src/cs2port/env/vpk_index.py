@@ -43,6 +43,7 @@ class Cs2AssetIndex(BaseModel):
     _vpk_systems: list[VPKFileSystem] | None = None
     _vmat_health_cache: dict[str, bool] | None = None
     _vmdl_health_cache: dict[str, bool] | None = None
+    _vmdl_propdata_cache: dict[str, bool] | None = None
 
     def _ensure_lookups(self) -> None:
         if self._mat_set is not None:
@@ -146,6 +147,30 @@ class Cs2AssetIndex(BaseModel):
         ok = all(self._vpk_has_compiled(vt + "_c") for vt in vtex_refs)
         self._vmat_health_cache[norm] = ok
         return ok
+
+    def model_has_prop_data(self, vmdl_path: str) -> bool:
+        """Check whether a native CS2 `.vmdl_c` defines a `prop_data` block.
+
+        CS2's `prop_physics` deletes any entity whose model lacks `prop_data` at map spawn
+        (e.g. `nuke_chair.vmdl`, `fire_extinguisher.vmdl`, `crate_extrasmall.vmdl`).
+        """
+        norm = vmdl_path.replace("\\", "/").strip().lower()
+        if norm.endswith("_c"):
+            norm = norm[:-2]
+        if self._vmdl_propdata_cache is None:
+            self._vmdl_propdata_cache = {}
+        if norm in self._vmdl_propdata_cache:
+            return self._vmdl_propdata_cache[norm]
+        systems = self._ensure_vpk_systems()
+        if not systems:
+            return True
+        raw = self._vpk_read_compiled(norm + "_c")
+        if raw is None:
+            self._vmdl_propdata_cache[norm] = False
+            return False
+        has_pd = b"prop_data" in raw
+        self._vmdl_propdata_cache[norm] = has_pd
+        return has_pd
 
     def is_model_healthy(self, vmdl_path: str) -> bool:
         """Verify a native CS2 .vmdl_c in local VPKs has all referenced .vmat_c/.vtex_c intact.

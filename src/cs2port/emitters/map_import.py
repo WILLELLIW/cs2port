@@ -14,6 +14,41 @@ from cs2port.emitters.models import write_virtual_gameinfo
 
 MapCompilePreset = Literal["preview", "fast", "full"]
 
+# VIS3 8-unit voxelization explodes memory (60M+ clusters -> OOM) on huge open skyboxes
+# such as multi-stage Surf tubes (e.g. surf_utopia_v3 spans ~25.5e12 u^3).
+_AUTO_VIS_MAX_WORLD_VOLUME = 4.0e12
+
+
+def decide_compile_vis(
+    *,
+    preset: MapCompilePreset,
+    vis_override: bool | None,
+    map_archetype: str = "standard",
+    world_volume: float | None = None,
+) -> tuple[bool, str | None]:
+    """Decide whether to enable `-vis` (VIS3) for `compile_vmap`, guarding against OOM.
+
+    GPU `toolsskybox_occluder` curtains still occlude stacked stages/background rooms even
+    when VIS3 is skipped, while avoiding 1h+ VIS3 OOM crashes on giant open-air Surf arenas.
+    """
+    if vis_override is not None:
+        return vis_override, None
+    if preset not in {"fast", "full"}:
+        return False, None
+    if map_archetype == "surf_kz":
+        return (
+            False,
+            "Surf/KZ 开放滑翔图默认跳过 VIS3（防巨型空腔爆内存），保留 GPU "
+            "toolsskybox_occluder 遮挡；如需强制开启请传 --vis",
+        )
+    if world_volume is not None and world_volume > _AUTO_VIS_MAX_WORLD_VOLUME:
+        return (
+            False,
+            f"地图包围盒体积（{world_volume / 1e12:.1f}e12 u³）超过 VIS3 安全阈值，"
+            "自动跳过 VIS3 防 OOM；如需强制开启请传 --vis",
+        )
+    return True, None
+
 
 class MapImportResult(BaseModel):
     """Structured result from Valve's source1import.exe VMF -> VMAP conversion."""

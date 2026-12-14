@@ -1740,6 +1740,10 @@ def test_skybox_occluder_extraction_and_kv2_injection(tmp_path: Path) -> None:
     sky_prism.bottom.mat = "TOOLS/TOOLSNODRAW"
     vmf.add_brush(sky_prism.solid)
 
+    # Horizontal ceiling cap should be skipped to keep Source 2 VIS3 outside flood-fill open
+    sky_roof = vmf.make_prism(Vec(-5000, 6479, 500), Vec(2000, 12000, 564), mat="TOOLS/TOOLSSKYBOX")
+    vmf.add_brush(sky_roof.solid)
+
     mixed_prism = vmf.make_prism(Vec(0, 0, 0), Vec(100, 100, 100), mat="TOOLS/TOOLSSKYBOX")
     mixed_prism.top.mat = "CONCRETE/FLOOR01"
     vmf.add_brush(mixed_prism.solid)
@@ -1810,6 +1814,155 @@ def test_tour_cfg_avoids_buddha_red_x_and_glow_sprite_fallback(tmp_path: Path) -
     assert '"particles/cs2port_weather/cs2port_rain.vpcf"' in patched
     assert '"materials/sprites/light_glow02.vtex"' in patched
     assert "materials/sprites/light_glow01.vtex" not in patched
+
+
+def test_ambustion_gibs_propdata_alt_skin_beams_and_prop_physics(tmp_path: Path) -> None:
+    """Verify BreakPieceExternal strip, prop_data base fix, alt skin, beam, and prop_physics."""
+    from cs2port.emitters.models import patch_vmdl_missing_materials
+    from cs2port.emitters.vmap_patch import (
+        patch_beam_entities_kv2,
+        patch_particle_entities_kv2,
+        patch_prop_physics_kv2,
+    )
+
+    addon = tmp_path / "addon"
+    (addon / "materials" / "models" / "props_pipes").mkdir(parents=True)
+    (addon / "materials" / "models" / "props_pipes" / "vp1.vmat").write_text("// ok\n", encoding="utf-8")
+    (addon / "models" / "props_office").mkdir(parents=True)
+    (addon / "models" / "props_office" / "valid_gib.vmdl").write_text("// gib\n", encoding="utf-8")
+    (addon / "models" / "props_office" / "no_pd.vmdl").write_text(
+        '<!-- kv3 -->\n{ rootNode = { _class = "RootNode" children = [ ] } }\n',
+        encoding="utf-8",
+    )
+
+    vmdl = addon / "models" / "props_office" / "monitor.vmdl"
+    vmdl.write_text(
+        '<!-- kv3 -->\n'
+        '{\n'
+        '\trootNode = {\n'
+        '\t\t_class = "RootNode"\n'
+        '\t\tchildren = [\n'
+        '\t\t\t{\n'
+        '\t\t\t\t_class = "MaterialGroupList"\n'
+        '\t\t\t\tchildren = [\n'
+        '\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t_class = "MaterialGroup"\n'
+        '\t\t\t\t\t\tname = "1"\n'
+        '\t\t\t\t\t\tremaps = [\n'
+        '\t\t\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t\t\tfrom = "materials/models/props_pipes/vp1.vmat"\n'
+        '\t\t\t\t\t\t\t\tto = "vp2.vmat"\n'
+        '\t\t\t\t\t\t\t},\n'
+        '\t\t\t\t\t\t]\n'
+        '\t\t\t\t\t},\n'
+        '\t\t\t\t]\n'
+        '\t\t\t},\n'
+        '\t\t\t{\n'
+        '\t\t\t\t_class = "BreakPieceList"\n'
+        '\t\t\t\tchildren = [\n'
+        '\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t_class = "BreakPieceExternal"\n'
+        '\t\t\t\t\t\tmodel = "models/gibs/props_office/computer_monitor01_p1.vmdl"\n'
+        '\t\t\t\t\t},\n'
+        '\t\t\t\t\t{\n'
+        '\t\t\t\t\t\t_class = "BreakPieceExternal"\n'
+        '\t\t\t\t\t\tmodel = "models/props_office/valid_gib.vmdl"\n'
+        '\t\t\t\t\t},\n'
+        '\t\t\t\t]\n'
+        '\t\t\t},\n'
+        '\t\t\t{\n'
+        '\t\t\t\t_class = "GenericGameData"\n'
+        '\t\t\t\tgame_class = "prop_data"\n'
+        '\t\t\t\tgame_keys = {\n'
+        '\t\t\t\t\tbase = "Wooden.LargeNoBreak"\n'
+        '\t\t\t\t}\n'
+        '\t\t\t},\n'
+        '\t\t]\n'
+        '\t}\n'
+        '}\n',
+        encoding="utf-8",
+    )
+    _, remaps = patch_vmdl_missing_materials(addon, ["models/props_office/monitor.vmdl"])
+    assert remaps >= 1
+    out_vmdl = vmdl.read_text(encoding="utf-8")
+    assert "computer_monitor01_p1.vmdl" not in out_vmdl
+    assert "models/props_office/valid_gib.vmdl" in out_vmdl
+    assert 'base = "Wooden.Large"' in out_vmdl
+    assert 'to = "vp2.vmat"' not in out_vmdl
+    assert 'to = "materials/' in out_vmdl
+
+    # Beam texture remaps: lgtning.vmt -> lightning.vmat, sprites/laserbeam.vmat -> cable.vmat
+    beam_kv2 = (
+        '"map_asset_references" "string_array"\n[\n'
+        '\t\t"sprites/lgtning.vmt",\n'
+        '\t\t"sprites/laserbeam.vmat"\n'
+        ']\n'
+        '"world" "CMapWorld"\n{\n\t"children" "element_array"\n\t[\n'
+        '\t\t"entity_properties" "EditGameClassProps"\n\t\t{\n'
+        '\t\t\t"classname" "string" "env_laser"\n'
+        '\t\t\t"texture" "string" "sprites/lgtning.vmt"\n'
+        '\t\t}\n'
+        '\t\t"entity_properties" "EditGameClassProps"\n\t\t{\n'
+        '\t\t\t"classname" "string" "env_beam"\n'
+        '\t\t\t"texture" "string" "sprites/laserbeam.vmat"\n'
+        '\t\t}\n'
+        '\t]\n}\n'
+    )
+    patched_beam, n_b = patch_beam_entities_kv2(beam_kv2, addon_content_root=addon)
+    assert n_b == 2
+    assert '"materials/cable/lightning.vmat"' in patched_beam
+    assert '"materials/cable/cable.vmat"' in patched_beam
+    assert "sprites/lgtning.vmt" not in patched_beam
+    assert "sprites/laserbeam.vmat" not in patched_beam
+
+    # Missing glow sprites glow08 & physcannon_blueflare1
+    glow_kv2 = (
+        '"map_asset_references" "string_array"\n[\n]\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "env_particle_glow"\n'
+        '\t"effect_textureOverride" "string" "materials/sprites/glow08.vtex"\n'
+        '}\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "env_particle_glow"\n'
+        '\t"effect_textureOverride" "string" "materials/sprites/physcannon_blueflare1.vtex"\n'
+        '}\n'
+    )
+    patched_glow, n_g = patch_particle_entities_kv2(glow_kv2)
+    assert n_g == 2
+    assert '"materials/sprites/glow07.vtex"' in patched_glow
+    assert '"materials/sprites/light_glow02.vtex"' in patched_glow
+
+    # prop_physics without prop_data upgrades to prop_physics_override; with prop_data stays prop_physics
+    phys_kv2 = (
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "prop_physics"\n'
+        '\t"model" "string" "models/props_office/no_pd.vmdl"\n'
+        '}\n'
+        '"entity_properties" "EditGameClassProps"\n{\n'
+        '\t"classname" "string" "prop_physics"\n'
+        '\t"model" "string" "models/props_office/monitor.vmdl"\n'
+        '}\n'
+    )
+    patched_phys, n_p = patch_prop_physics_kv2(phys_kv2, addon_content_root=addon)
+    assert n_p == 1
+    assert patched_phys.count('"classname" "string" "prop_physics_override"') == 1
+    assert patched_phys.count('"classname" "string" "prop_physics"') == 1
+
+    # VIS3 auto-guard skips open Surf/KZ and >4e12 u^3 cavities while honoring explicit --vis
+    from cs2port.emitters.map_import import decide_compile_vis
+
+    use_vis, reason = decide_compile_vis(preset="fast", vis_override=None, map_archetype="surf_kz")
+    assert not use_vis and reason is not None
+    use_vis_big, reason_big = decide_compile_vis(
+        preset="fast", vis_override=None, map_archetype="zombie_escape", world_volume=25.5e12
+    )
+    assert not use_vis_big and reason_big is not None
+    use_vis_ok, _ = decide_compile_vis(
+        preset="fast", vis_override=None, map_archetype="zombie_escape", world_volume=0.51e12
+    )
+    assert use_vis_ok
+    use_vis_forced, _ = decide_compile_vis(preset="fast", vis_override=True, map_archetype="surf_kz")
+    assert use_vis_forced
 
 
 

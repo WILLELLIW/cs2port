@@ -344,6 +344,255 @@ def _strip_missing_door_damage_models(
     return out, removed
 
 
+# Verified valid `base` keys from CS2 `game/csgo/pak01_dir.vpk` -> `scripts/propdata.txt`
+_CS2_VALID_PROPDATA_BASES: dict[str, str] = {
+    b.lower(): b
+    for b in (
+        "Cloth.Base",
+        "Cloth.Small",
+        "Cloth.Medium",
+        "Cloth.Large",
+        "Cloth.Object",
+        "Door.Standard",
+        "Flesh.Base",
+        "Flesh.Tiny",
+        "Flesh.Small",
+        "Glass.Base",
+        "Glass.Small",
+        "Glass.Window",
+        "Glass.CSWindow",
+        "Glass.picture",
+        "Glass.CSWindow2",
+        "Glass.WindowStrong",
+        "Item.Base",
+        "Item.Small",
+        "Item.Medium",
+        "Item.Large",
+        "Metal.Base",
+        "Metal.Small",
+        "Metal.Medium",
+        "Metal.Large",
+        "Metal.break",
+        "Metal.break2",
+        "Metal.MediumClient",
+        "Cardboard.Base",
+        "Cardboard.Small",
+        "Cardboard.physics",
+        "Cardboard.Medium",
+        "Cardboard.Large",
+        "Cardboard.break",
+        "Cardboard.Indestructable",
+        "Cardboard.breakclient",
+        "Plastic.Base",
+        "Plastic.Small",
+        "Plastic.Medium",
+        "Plastic.Large",
+        "Plastic.break",
+        "PlasticSmall.break",
+        "PlasticSmall.NoBreak",
+        "Plastic.Small2",
+        "Plastic.SmallClient",
+        "Pottery.Base",
+        "Pottery.Small",
+        "Pottery.Medium",
+        "Pottery.Large",
+        "Pottery.Huge",
+        "Pottery.break",
+        "Pottery.Plant",
+        "Pottery.break2",
+        "Pottery.PlantBreak",
+        "Stone.Base",
+        "Stone.Small",
+        "Stone.Medium",
+        "Stone.Large",
+        "Stone.Huge",
+        "Stone.Gigantic",
+        "Wooden.Base",
+        "Wooden.Tiny",
+        "Wooden.Small",
+        "Wooden.chair",
+        "Wooden.Medium",
+        "Wooden.MediumNobreak",
+        "Wooden.Large",
+        "Wooden.Huge",
+        "Wooden.sticks",
+        "Wooden.Barrel",
+        "Wooden.Small2",
+        "Wooden.Barrel2",
+    )
+}
+
+
+def _strip_missing_break_pieces(
+    vmdl_text: str,
+    addon_root: Path,
+    *,
+    cs2_index: Cs2AssetIndex | None = None,
+) -> tuple[str, int]:
+    """Strip `BreakPieceExternal` entries whose target gib `.vmdl` does not exist.
+
+    Prevents compile/runtime `ERROR_FILEOPEN` spam for legacy Source 1 gib chunks (e.g.
+    `models/gibs/props_office/computer_monitor01_p1.vmdl`) absent from all VPK sources.
+    """
+    if '"BreakPieceExternal"' not in vmdl_text:
+        return vmdl_text, 0
+
+    removed = 0
+
+    def _check_piece(match: re.Match[str]) -> str:
+        nonlocal removed
+        blk = match.group(0)
+        m_mdl = re.search(r'\bmodel\s*=\s*"([^"]+)"', blk)
+        if not m_mdl:
+            return blk
+        raw_ref = m_mdl.group(1).replace("\\", "/").strip().lstrip("/")
+        if not raw_ref:
+            return blk
+        low = raw_ref.lower()
+        if not low.startswith("models/"):
+            low = f"models/{low}"
+        if not low.endswith(".vmdl"):
+            low = f"{low}.vmdl"
+        if (addon_root / low).exists():
+            return blk
+        if cs2_index is not None and cs2_index.has_model(low):
+            return blk
+        removed += 1
+        return ""
+
+    out = re.sub(
+        r'[ \t]*\{\s*_class\s*=\s*"BreakPieceExternal"[^}]*\},?[ \t]*\r?\n?',
+        _check_piece,
+        vmdl_text,
+        flags=re.DOTALL,
+    )
+    return out, removed
+
+
+def _sanitize_prop_data_base(vmdl_text: str) -> tuple[str, bool]:
+    """Sanitize Source 1 `prop_data.base` entries missing from CS2 `scripts/propdata.vdata`.
+
+    CS2 deletes any `prop_physics` whose `.vmdl` references an unknown `prop_data` base (e.g.
+    HL2/CS:S `Wooden.LargeNoBreak`). Maps to the closest verified CS2 base.
+    """
+    if '"prop_data"' not in vmdl_text:
+        return vmdl_text, False
+
+    changed = False
+
+    def _fix_pd_block(match: re.Match[str]) -> str:
+        nonlocal changed
+        blk = match.group(0)
+        m_base = re.search(r'(\bbase\s*=\s*)"([^"]*)"', blk)
+        if not m_base:
+            return blk
+        cur = m_base.group(2).strip()
+        if not cur:
+            return blk
+        low = cur.lower()
+        target = _CS2_VALID_PROPDATA_BASES.get(low)
+        if target is None:
+            # Strip Source 1 `NoBreak` / `Client` suffixes (e.g. Wooden.LargeNoBreak -> Wooden.Large)
+            stripped = re.sub(r"(?:nobreak|client)$", "", low)
+            target = _CS2_VALID_PROPDATA_BASES.get(stripped)
+        if target is None and "." in low:
+            family = low.split(".", 1)[0]
+            target = _CS2_VALID_PROPDATA_BASES.get(f"{family}.medium") or _CS2_VALID_PROPDATA_BASES.get(
+                f"{family}.base"
+            )
+        if target is None:
+            target = "Metal.Medium"
+        if target != cur:
+            changed = True
+            return blk[: m_base.start(2)] + target + blk[m_base.end(2) :]
+        return blk
+
+    out = re.sub(
+        r'game_class\s*=\s*"prop_data"\s*game_keys\s*=\s*\{[^}]*\}',
+        _fix_pd_block,
+        vmdl_text,
+        flags=re.DOTALL,
+    )
+    return out, changed
+
+
+def _resolve_vmdl_material_target(
+    raw_mat: str,
+    *,
+    local_vmats: set[str],
+    local_by_stem: dict[str, str],
+    cs2_index: Cs2AssetIndex | None,
+) -> str:
+    """Resolve a missing or bare-named material inside a ModelDoc `.vmdl`."""
+    low = raw_mat.replace("\\", "/").strip().lower()
+    if low.endswith(".vmt"):
+        low = low[:-4] + ".vmat"
+    with_prefix = low if low.startswith("materials/") else f"materials/{low}"
+    if with_prefix in local_vmats:
+        return with_prefix
+    if cs2_index is not None and cs2_index.has_material(with_prefix):
+        return with_prefix
+    if Path(with_prefix).stem in local_by_stem:
+        return local_by_stem[Path(with_prefix).stem]
+    if cs2_index is not None:
+        cand, tier = cs2_index.find_best_material_candidate(
+            with_prefix[:-5] + ".vmt" if with_prefix.endswith(".vmat") else with_prefix
+        )
+        if cand is not None and tier in {"exact", "stem"}:
+            return cand
+    return _pick_vmdl_fallback(low, cs2_index)
+
+
+def _fix_alt_material_group_targets(
+    vmdl_text: str,
+    *,
+    local_vmats: set[str],
+    local_by_stem: dict[str, str],
+    cs2_index: Cs2AssetIndex | None,
+) -> tuple[str, int]:
+    """Fix missing or bare-named `to = "..."` material targets inside alternate `MaterialGroup` skins.
+
+    CS2 resolves alternate skin `MaterialGroup` targets directly rather than chaining through
+    `DefaultMaterialGroup`, so bare entries like `to = "vp2.vmat"` fail map/model compile.
+    """
+    if '"MaterialGroup"' not in vmdl_text:
+        return vmdl_text, 0
+
+    fixed = 0
+
+    def _fix_to(m: re.Match[str]) -> str:
+        nonlocal fixed
+        cur = m.group(2).strip()
+        low = cur.replace("\\", "/").lower()
+        is_valid = low.startswith("materials/") and (
+            low in local_vmats or (cs2_index is not None and cs2_index.has_material(low))
+        )
+        if is_valid:
+            return m.group(0)
+        resolved = _resolve_vmdl_material_target(
+            cur,
+            local_vmats=local_vmats,
+            local_by_stem=local_by_stem,
+            cs2_index=cs2_index,
+        )
+        if resolved != cur:
+            fixed += 1
+            return f'{m.group(1)}"{resolved}"'
+        return m.group(0)
+
+    def _patch_mg(match: re.Match[str]) -> str:
+        blk = match.group(0)
+        return re.sub(r'(\bto\s*=\s*)"([^"]+)"', _fix_to, blk)
+
+    out = re.sub(
+        r'\{\s*_class\s*=\s*"MaterialGroup"\s.*?\]\s*\}',
+        _patch_mg,
+        vmdl_text,
+        flags=re.DOTALL,
+    )
+    return out, fixed
+
+
 def patch_vmdl_missing_materials(
     addon_content_root: Path,
     vmdl_rel_paths: list[str],
@@ -380,8 +629,20 @@ def patch_vmdl_missing_materials(
         text, door_dmg_fixed = _strip_missing_door_damage_models(
             text, addon_root, cs2_index=cs2_index
         )
-        if bg_fixed or idle_fixed or door_dmg_fixed:
+        text, gibs_fixed = _strip_missing_break_pieces(
+            text, addon_root, cs2_index=cs2_index
+        )
+        text, pd_fixed = _sanitize_prop_data_base(text)
+        text, alt_mg_fixed = _fix_alt_material_group_targets(
+            text,
+            local_vmats=local_vmats,
+            local_by_stem=local_by_stem,
+            cs2_index=cs2_index,
+        )
+        if bg_fixed or idle_fixed or door_dmg_fixed or gibs_fixed or pd_fixed or alt_mg_fixed:
             vmdl_path.write_text(text, encoding="utf-8")
+            if alt_mg_fixed > 0:
+                total_remaps += alt_mg_fixed
 
         refs_path = vmdl_path.with_name(f"{vmdl_path.stem}_refs.txt")
         if not refs_path.exists():

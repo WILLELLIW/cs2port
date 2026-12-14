@@ -20,6 +20,7 @@ from cs2port.emitters import (
     VmapPatchSummary,
     compile_resources,
     compile_vmap,
+    decide_compile_vis,
     export_map_assets_and_materials,
     export_sounds_and_soundevents,
     export_vscripts_to_cs_script,
@@ -806,6 +807,9 @@ def port(
             f"{sky3d_note}{weather_note}、"
             f"室内异常光源（{patch_summary.fixed_env_lights} 盏）、"
             f"动态模型初始动画（{patch_summary.fixed_prop_dynamic_anims} 个）、"
+            f"物理模型升级（{patch_summary.upgraded_prop_physics} 个）、"
+            f"光束修补（{patch_summary.fixed_beam_entities} 个）、"
+            f"天空遮挡片（+{patch_summary.injected_skybox_occluders} 块）、"
             f"粒子重定向（{patch_summary.remapped_particles} 个）、"
             f"Surf/传送修补（{patch_summary.fixed_surf_entities} 处）、"
             f"SoundEvent 音频（{patch_summary.converted_soundevents} 实体 / "
@@ -929,16 +933,33 @@ def port(
                 for err_ln in sky_compile_res.error_lines[:8]:
                     console.print(f"    [yellow]- {err_ln}[/yellow]")
 
+        world_vol: float | None = None
+        if ir.meta.world_bounds is not None:
+            wb = ir.meta.world_bounds
+            world_vol = (
+                max(0.0, wb.max_xyz[0] - wb.min_xyz[0])
+                * max(0.0, wb.max_xyz[1] - wb.min_xyz[1])
+                * max(0.0, wb.max_xyz[2] - wb.min_xyz[2])
+            )
+        effective_vis, vis_skip_reason = decide_compile_vis(
+            preset=compile_preset,  # type: ignore[arg-type]
+            vis_override=vis,
+            map_archetype=ir.meta.map_archetype,
+            world_volume=world_vol,
+        )
+        if vis_skip_reason:
+            console.print(f"  [yellow]VIS3 保护：{vis_skip_reason}[/yellow]")
+
         console.print(
-            f"[bold][6/6] 正在调用 resourcecompiler.exe 编译整图（预设 {compile_preset}）："
-            f"{imp_res.vmap_path}[/bold]"
+            f"[bold][6/6] 正在调用 resourcecompiler.exe 编译整图（预设 {compile_preset}，"
+            f"vis={'on' if effective_vis else 'off'}）：{imp_res.vmap_path}[/bold]"
         )
         map_res = compile_vmap(
             Path(env_report.cs2_resourcecompiler),
             Path(imp_res.vmap_path),
             work_dir=out_root / "_compile_logs" / "map",
             preset=compile_preset,  # type: ignore[arg-type]
-            vis=vis,
+            vis=effective_vis,
         )
         console.print(
             f"整图编译结束 (exit={map_res.returncode}) | 日志：{map_res.log_path}"
